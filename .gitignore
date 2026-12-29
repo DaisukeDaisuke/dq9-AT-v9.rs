@@ -1,6 +1,8 @@
 /target/
 /pkg/
 /public/pkg/
+/public/coi-serviceworker.min.js
+/public/coi-serviceworker.LICENSE
 /public/examples/
 *.nds
 *.mp4

@@ -202,6 +202,21 @@ impl Engine {
             .frame(&self.rom, pts, rgba)
             .map(|v| v.to_string())
     }
+    pub fn watch_title(&mut self, pts: f64, rgba: &[u8]) -> std::result::Result<String, String> {
+        self.survey
+            .as_mut()
+            .ok_or("initialize survey first")?
+            .watch_title(pts, rgba)
+            .map(|v| v.to_string())
+    }
+    pub fn watch(&self, title: &str, rgba: &[u8]) -> std::result::Result<String, String> {
+        let title = serde_json::from_str(title).map_err(|e| e.to_string())?;
+        self.survey
+            .as_ref()
+            .ok_or("initialize survey first")?
+            .watch(&title, rgba)
+            .map(|v| v.to_string())
+    }
     pub fn query(&mut self, request: &str) -> std::result::Result<String, String> {
         let v = serde_json::from_str(request).map_err(|e| format!("invalid JSON: {e}"))?;
         self.execute(v).map(|v| v.to_string())
@@ -224,6 +239,13 @@ impl Engine {
                 let info = survey.report()?;
                 self.survey = Some(survey);
                 Ok(info)
+            }
+            "prepare_hall" => {
+                self.survey
+                    .as_mut()
+                    .ok_or("initialize survey first")?
+                    .prepare_hall(&self.rom)?;
+                Ok(Value::Null)
             }
             "scan_result" | "passage_start" | "passage_finish" | "passage_solve" | "hall_solve" => {
                 let survey = self.survey.as_mut().ok_or("initialize survey first")?;

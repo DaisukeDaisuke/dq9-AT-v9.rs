@@ -1,103 +1,183 @@
 import init,{Engine} from '../pkg/dq9_at.js';
 import {openMP4,decode} from './mp4.js';
 
-// A dedicated worker per run. Terminating it also cancels a synchronous DAG
-// search, releases the movie/ROM and prevents stale results on the next run.
-let engine, source, live, seed, canvas, ctx, grid, visits=0, log=[], total=0, skipped=0;
+// This worker owns decoding, timestamps and publication, never a DAG solve.
+// Each child runs its own Rust/Wasm instance; terminating the run also tears
+// down its children. The ordered solver mailbox preserves the original graph.
+let engine,live,seed,ctx,grid,solver,visits=0,log=[],total=0,skipped=0;
+const readers=[];
 const query=v=>JSON.parse(engine.query(JSON.stringify(v)));
 const status=message=>postMessage({message});
+const fail=e=>postMessage({error:String(e)});
+function child(){
+  const worker=new Worker(new URL('./compute.js',import.meta.url),{type:'module'});
+  const mailbox=[];
+  worker.onerror=e=>fail(e.message||'Worker failed');
+  worker.onmessage=({data})=>{
+    const {resolve,reject}=mailbox.shift();
+    if(data.error)reject(Error(data.error));else resolve(data);
+  };
+  return (op,args={},transfer=[])=>new Promise((resolve,reject)=>{
+    mailbox.push({resolve,reject});worker.postMessage({op,...args},transfer);
+  });
+}
 function record(value){
   const line=JSON.stringify(value)+'\n';
   if(total+line.length<=32*1024*1024){log.push(line);total+=line.length;}else skipped++;
 }
 function publish(report,done=false,interim=false){
-  // The download always contains the result, even when frame logging fills up.
   const line=JSON.stringify({type:'passage',...report})+'\n';
   const blob=new Blob([...log,line,JSON.stringify({type:'log',omitted:skipped})+'\n'],{type:'application/x-ndjson'});
   postMessage({report,done,blob});
   if(!interim)log.push(line);
 }
 function normalize(frame,band=false){
-  // Side-by-side screens at the top of a capture, or an already cropped pair.
-  // Keep the title band on precisely the same pixel grid as the full pass.
   const w=frame.displayWidth,h=Math.round(w*3/8);
   if(w<512 || h>frame.displayHeight)throw Error('左右に上・下画面が並ぶ、幅512px以上の映像を指定してください');
   ctx.drawImage(frame,0,0,w,h,0,0,512,192);
   return ctx.getImageData(0,0,band?256:512,band?18:192).data;
 }
-function start(start,anchor,shrine_visit='auto'){
-  query({op:'passage_start',start,anchor,shrine_visit});
-  grid={start,last:-1,active:false,gaps:0,frames:0,between:[],discontinuities:[]};
+async function start(start,anchor,shrine_visit='auto'){
+  await solver('query',{request:{op:'passage_start',start,anchor,shrine_visit}});
+  query({op:'passage_start',start});
+  grid={start,last:-1,active:false,gaps:0,frames:0,discontinuities:[],outstanding:[],runs:[],pending:0};
 }
-function west(){
-  status('西ベクセリアの AT 候補を照合中…');
-  const report=query({op:'passage_solve',continue_hall:true});
-  report.source=live?'live':'movie';report.gaps=grid.gaps;
-  report.discontinuities=grid.discontinuities.slice();
-  report.passage=visits+1;
-  return report;
-}
-function finish(){
-  const report=grid.west??west();
-  if(report.continue_hall){
-    status('広間の敵と AT 候補を照合中…');
-    const hall=query({op:'hall_solve'});
-    (report.axis_retry??report).hall=hall;
-    report.hallGaps=grid.gaps-report.gaps;
+function display(row,pixels,archive=false){
+  if(grid.active || row.map || row.f%30===0)record(row);
+  if(row.f%6===0 || row.ready || row.spots.length || row.map?.startsWith('D04')){
+    postMessage({row,pixels,seed,gaps:grid.gaps,passage:visits+1,archive},[pixels.buffer]);
   }
+}
+function beginWest(){
+  const gaps=grid.gaps,discontinuities=grid.discontinuities.slice();
+  grid.west=solver('west').then(({result:r})=>{
+    Object.assign(r,{source:live?'live':'movie',gaps,discontinuities,passage:visits+1});
+    if(!r.continue_hall)grid.closed=true;
+    publish(r,false,true);
+    return r;
+  });
+  grid.west.catch(fail);
+}
+function closeTail(){
+  if(grid.hall)return;
+  grid.closed=true;
+  grid.hall=grid.west.then(async r=>{
+    if(!r.continue_hall)return;
+    const branch=r.axis_retry??r;
+    branch.hall=grid.overflow?{status:'UNRESOLVED',reason:'capture_queue'}:
+      (await solver('query',{request:{op:'hall_solve'}})).result;
+    publish(r,false,true);
+  });
+  grid.hall.catch(fail);
+}
+// Bound the solver mailbox independently of the preview. For recorded input
+// the original file is seekable, so a backlog needs only a timestamp.
+function feedTail(pixels,pts,f){
+  grid.pending++;
+  const keep=f%3!==0;
+  grid.lastTail=solver('tail',{pixels,pts,keep},keep?[pixels.buffer]:[]).then(({result:row,pixels:image})=>{
+    grid.pending--;
+    if(!row){
+      if(!grid.closed && keep)grid.between.push({pixels:image,pts});
+      return;
+    }
+    for(const [i,spots] of (row.between??[]).entries()){
+      if(!spots.length)continue;
+      const prior=grid.between[i];
+      display({pts:prior.pts,f:row.f-2+i,map:'D04M02',spots,stage:'hall'},prior.pixels,true);
+    }
+    grid.between=[];
+    if(row.ready)closeTail();
+  });
+  grid.lastTail.catch(fail);
+}
+async function flushOne(){
+  const {job,pts,f,title}=grid.outstanding.shift();
+  const {result,pixels}=await job;
+  const row={...result,title,pts,f,stage:'shrine'};
+  if(row.map==='D04M02'){
+    if(!grid.room){grid.room={first:pts,last:pts,samples:0,detections:0};grid.runs.push(grid.room);}
+    grid.room.last=pts;grid.room.samples++;grid.room.detections+=row.spots.length;
+  }else grid.room=null;
+  display(row,pixels);
+}
+async function watch(pixels,pts,f){
+  if(!grid.closed && !grid.replay){
+    if(grid.pending<512)feedTail(pixels,pts,f);
+    else if(live){grid.overflow=true;closeTail();}
+    else grid.replay={pts,f};
+  }
+  if(f%3!==0)return false;
+  const title=engine.watch_title(pts,new Uint8Array(pixels.buffer));
+  const name=JSON.parse(title),keys=name?.keys??[];
+  const inside=keys.some(key=>key.startsWith('D04'));
+  if(inside)grid.entered=true;
+  // A blank, battle or menu isn't an exit. Require a named destination,
+  // allowing F06 while we are still approaching the shrine.
+  const outside=keys.length && !inside && (grid.entered || !keys.includes('F06'));
+  if(outside && grid.destination===name.title){grid.exit={title:name.title,pts};return true;}
+  grid.destination=outside?name.title:null;
+  const read=readers[grid.next++%readers.length];
+  const job=read('watch',{pixels,title},[pixels.buffer]);
+  job.catch(fail);
+  grid.outstanding.push({job,pts,f,title:name?.title});
+  if(grid.outstanding.length>=readers.length)await flushOne();
+  return false;
+}
+async function finish(file,source){
+  while(grid.outstanding.length)await flushOne();
+  if(!grid.west)beginWest();
+  await grid.lastTail;
+  if(!grid.closed && grid.replay){
+    status('広間の AT 候補を照合中…');
+    let last=grid.replay.f-1;
+    await decode(file,source,{start:grid.replay.pts,stop:grid.previous+1e-6},async(frame,pts)=>{
+      const f=Math.floor((pts-grid.start)*30+0.49998);
+      if(f<=last)return false;
+      last=f;
+      feedTail(normalize(frame),pts,f);
+      await grid.lastTail;
+      return grid.closed;
+    });
+  }
+  closeTail();
+  await grid.hall;
+  const r=await grid.west;
+  r.hallGaps=grid.gaps-r.gaps;
+  r.observation={rooms:grid.runs,exit:grid.exit??null};
   visits++;
-  return report;
+  return r;
 }
 // At most one real picture per 30 Hz bin. Never manufacture missing images.
-function measure(frame,pts){
-  if(!grid)start(pts);
-  // At 60 Hz the v6 fps=30 filter selects samples 0,2,4,... .
+async function measure(frame,pts){
+  if(!grid)await start(pts);
   const bin=()=>Math.floor((pts-grid.start)*30+0.49998);
-  const i=bin();
-  const previous=grid.previous;grid.previous=pts;
-  if(!grid.west && pts>=grid.stop)return true;
+  const i=bin(),previous=grid.previous;
+  if(!grid.westMap && pts>=grid.stop)return true;
   if(i<=grid.last)return false;
   if(i>grid.last+1){
-    if(live && !grid.active)start(pts);
+    if(live && !grid.active)await start(pts);
     else {
       if(grid.discontinuities.length<32)grid.discontinuities.push({previous,pts,missing:i-grid.last-1});
       grid.gaps+=i-grid.last-1;
     }
   }
-  grid.last=bin();
+  grid.previous=pts;grid.last=bin();grid.frames++;
   const pixels=live?frame:normalize(frame);
-  const row=JSON.parse(engine.passage_frame(pts,new Uint8Array(pixels.buffer)));
-  grid.frames++;
-  if(!row){
-    if(grid.west)grid.between.push({pixels,pts});
-    return false;
-  }
-  // Release intervening pictures only when the room is confirmed through
-  // the next sample. A 30 Hz label can land on either one of these frames.
-  for(const [i,spots] of (row.between??[]).entries()){
-    if(!spots.length)continue;
-    const {pixels,pts}=grid.between[i];
-    const detail={pts,f:row.f-2+i,map:'D04M02',spots,stage:'hall'};
-    record(detail);postMessage({row:detail,pixels,seed,gaps:grid.gaps,passage:visits+1},[pixels.buffer]);
-  }
-  grid.between=[];
+  if(grid.west)return watch(pixels,pts,grid.last);
+  const {result:row,pixels:image}=await solver('frame',{pts,pixels},[pixels.buffer]);
+  if(!row)return false;
   if(row.map==='F05'||row.map==='F06')grid.active=true;
-  if(grid.active || row.map || row.f%30===0)record(row);
-  if(row.f%6===0 || row.ready || row.spots.length || row.map?.startsWith('D04')){
-    postMessage({row,pixels,seed,gaps:grid.gaps,passage:visits+1},[pixels.buffer]);
-  }
-  if(row.ready && !grid.west){
-    grid.west=west();
-    if(grid.west.continue_hall){
-      publish(grid.west,false,true);
-      status('ふういんのほこらへの移動を確認中…');
-      return false;
-    }
-  }
-  return row.ready;
+  if(row.map==='F06')grid.westMap=true;
+  display(row,image);
+  if(!row.ready)return false;
+  if(!grid.westMap)return true;
+  grid.next=0;grid.between=[];
+  beginWest();
+  return false;
 }
 async function movie(file){
-  source=await openMP4(file);
+  const source=await openMP4(file);
   const {duration}=source;
   let clips=[{window:[0,duration]}];
   if(duration>120){
@@ -112,38 +192,49 @@ async function movie(file){
   }
   for(const [j,clip] of clips.entries()){
     const [a,b,anchor]=clip.window;
-    start(a,anchor,clip.shrine_visit);
+    await start(a,anchor,clip.shrine_visit);
     status(`通過区間 ${j+1} / ${clips.length} を解析中`);
     grid.stop=b;
-    await decode(file,source,{start:a},measure);
+    await decode(file,source,{start:a,stop:clips[j+1]?.window[0]},measure);
     if(!grid.frames)throw Error('動画フレームを復号できませんでした');
-    publish(finish(),j===clips.length-1);
+    publish(await finish(file,source),j===clips.length-1);
   }
 }
 async function run({rom,file,initial}){
   status('ROM と地図・敵の色を読み込み中…');
   await init();
   if(!rom || rom.size!==256*1024*1024)throw Error('JPN ROM（256 MiB）を選択してください');
-  engine=new Engine(new Uint8Array(await rom.arrayBuffer()));
-  const info=query({op:'survey',video:file?.name??'',seed:initial||null});
-  seed=info.seed;live=!file;
-  canvas=new OffscreenCanvas(512,192);
-  ctx=canvas.getContext('2d',{willReadFrequently:true,alpha:false});
+  const bytes=new Uint8Array(await rom.arrayBuffer());
+  engine=new Engine(bytes);
+  const survey={op:'survey',video:file?.name??'',seed:initial||null};
+  seed=query(survey).seed;live=!file;
+  // Under COOP/COEP, share a single read-only ROM input across workers.
+  // File/offline mode can use structured-cloned Blob handles instead.
+  let input=rom;
+  if(self.crossOriginIsolated){input=new SharedArrayBuffer(bytes.length);new Uint8Array(input).set(bytes);}
+  solver=child();
+  await solver('init',{rom:input,survey});
+  const count=Math.max(1,Math.min(3,(navigator.hardwareConcurrency||4)-2));
+  for(let i=0;i<count;i++)readers.push(child());
+  await Promise.all(readers.map(read=>read('init',{rom:input,survey,matcher:true})));
+  ctx=new OffscreenCanvas(512,192).getContext('2d',{willReadFrequently:true,alpha:false});
   ctx.imageSmoothingQuality='high';
   postMessage({initialized:true,seed});
   if(file)await movie(file);
 }
-self.onmessage=async({data})=>{
-  try{
+let queue=Promise.resolve(),done=false;
+self.onmessage=({data})=>{
+  queue=queue.then(async()=>{
+    if(done)return;
     if(data.pixels){
-      if(measure(data.pixels,data.pts)){
-        publish(finish(),true);
-        self.close();return;
+      if(await measure(data.pixels,data.pts)){
+        done=true;publish(await finish(),true);return;
       }
       postMessage({ack:true});
     }else if(data.end){
-      if(grid?.frames)publish(finish(),true);
+      done=true;
+      if(grid?.frames)publish(await finish(),true);
       else postMessage({done:true});
     }else await run(data);
-  }catch(e){postMessage({error:String(e)});}
+  }).catch(e=>{done=true;fail(e);});
 };

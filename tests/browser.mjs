@@ -27,7 +27,9 @@ async function until(pred,max=15000){
   throw Error('timeout: '+await status());
 }
 try{
-  await send('Page.reload',{ignoreCache:true});await sleep(1200);
+  // A hard reload bypasses the COI service worker, unlike a normal visit.
+  await send('Page.reload');await sleep(1200);
+  if(process.env.COI)assert(await js('crossOriginIsolated && !!navigator.serviceWorker.controller'));
   await choose('#rom',rom);await choose('#movie',video);
   await click('process');await sleep(150);await click('cancel');assert.equal(await status(),'停止しました');
   if(process.env.SHARE){
@@ -50,10 +52,34 @@ try{
     await click('cancel');
   }else{
     await click('cancel');assert.equal(await status(),'停止しました');
-    await click('process');await until(s=>s==='解析完了',600000);
+    const count=Number(process.env.VISITS);
+    if(count)await js(`{
+      const Native=Worker;
+      window.Worker=class extends Native {
+        constructor(...args){
+          super(...args);
+          this.addEventListener('message',({data})=>{
+            if(data.report?.observation && data.report.passage===${count}){
+              window.testFinished=true;
+              setTimeout(()=>document.getElementById('cancel').click(),0);
+            }
+          });
+        }
+      };
+    }`);
+    await click('process');await until(s=>s==='解析完了'||(count && s==='停止しました'),count?3600000:600000);
+    if(count)assert(await js('window.testFinished'));
   }
   const reports=await js(`(async()=>{const text=await(await fetch(document.getElementById('download').href)).text();return text.trim().split('\\n').map(JSON.parse).filter(x=>x.type==='passage')})()`);
   assert(reports.length);
+  if(process.env.VISITS){
+    assert.equal(reports.length,Number(process.env.VISITS));
+    for(const report of reports){
+      const {rooms,exit}=report.observation;
+      assert(rooms.length && rooms.every((r,i)=>r.first<=r.last && (!i||r.first>rooms[i-1].last)));
+      if(exit)assert(exit.pts>rooms.at(-1).last);
+    }
+  }
   assert.equal(await js(`document.getElementById('choice').options.length`),reports.length);
   if(reports[0].F05){
     await js(`document.getElementById('choice').selectedIndex=0;document.getElementById('choice').dispatchEvent(new Event('change'))`);

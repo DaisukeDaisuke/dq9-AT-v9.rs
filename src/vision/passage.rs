@@ -97,7 +97,7 @@ fn screen(rgba: &[u8], x: usize) -> Image {
         .collect();
     Image {
         w: 256,
-        h: 192,
+        h: rgba.len() / 2048,
         data,
     }
 }
@@ -173,8 +173,45 @@ pub(crate) struct Leg {
     #[serde(skip)]
     pub patches: Map<i64, Image>,
 }
+// The right-aligned name is independent of pin and enemy movement. Compare
+// the small display band to the last read, not to the previous video frame:
+// a gradual fade must eventually invalidate the cache too.
+#[derive(Default)]
+struct NameCache {
+    band: Vec<u8>,
+    at: f64,
+    title: Value,
+}
+impl NameCache {
+    fn refresh(&mut self, pts: f64, top: &Image) -> bool {
+        let pixels = || {
+            top.data
+                .as_chunks::<256>()
+                .0
+                .iter()
+                .take(18)
+                .flat_map(|row| row[136..250].iter().copied().map(gray))
+        };
+        if (0.0..1.0).contains(&(pts - self.at))
+            && !self.band.is_empty()
+            && pixels()
+                .zip(&self.band)
+                .filter(|(x, y)| x.abs_diff(**y) > 32)
+                .take(24)
+                .count()
+                < 24
+        {
+            return false;
+        }
+        self.band.clear();
+        self.band.extend(pixels());
+        self.at = pts;
+        true
+    }
+}
 #[derive(Default)]
 struct Clip {
+    names: NameCache,
     start: f64,
     anchor: Option<f64>,
     n: i64,
@@ -255,6 +292,24 @@ impl Survey {
     }
     fn title(&self, top: &Image) -> Value {
         read_filtered(&self.titles, top, RIGHT, &self.targets)
+    }
+    fn frame_title(&mut self, pts: f64, top: &Image) -> Value {
+        if self.clip.names.refresh(pts, top) {
+            self.clip.names.title = self.title(top);
+        }
+        self.clip.names.title.clone()
+    }
+    pub fn watch_title(&mut self, pts: f64, rgba: &[u8]) -> Result<Value> {
+        ensure!(
+            pts.is_finite() && rgba.len() == 512 * 192 * 4,
+            "invalid observation"
+        );
+        let top = screen(&rgba[..18 * 2048], 0);
+        if self.clip.names.refresh(pts, &top) {
+            // Any named destination, including a warp to town, may end a visit.
+            self.clip.names.title = read(&self.titles, &top, RIGHT);
+        }
+        Ok(self.clip.names.title.clone())
     }
     pub fn scan(&mut self, pts: f64, rgba: &[u8]) -> Result<()> {
         ensure!(
@@ -344,7 +399,7 @@ impl Survey {
         let bottom = screen(rgba, 1024);
         let sample = f % 3 == 0;
         let title = if sample {
-            self.title(&top)
+            self.frame_title(pts, &top)
         } else {
             Value::Null
         };
@@ -600,6 +655,21 @@ impl Survey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn title_reuse_and_invalidation() {
+        let mut names = NameCache::default();
+        let mut image = Image::new(256, 192, [0; 3]);
+        assert!(names.refresh(5., &image));
+        for i in 1..10 {
+            image.data[256 * 60 + i] = [255; 3]; // pin or map motion, not a name
+            assert!(!names.refresh(5. + i as f64 / 10., &image));
+        }
+        assert!(names.refresh(6., &image));
+        image.data[210..250].fill([255; 3]);
+        assert!(names.refresh(6.1, &image));
+        assert!(!names.refresh(6.2, &image));
+        assert!(names.refresh(0., &image));
+    }
     #[test]
     fn recording_ids() {
         assert_eq!(

@@ -10,6 +10,9 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build-web.sh'
+      - 'checkout-coi.sh'
+      - '.gitmodules'
+      - 'vendor/coi-serviceworker'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -26,7 +29,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Build and test the static site
@@ -39,8 +42,9 @@ jobs:
           cargo fetch --locked
           ./build-web.sh
           node tests/wasm.mjs
+          node tests/parallel.mjs
           for script in public/web/*.js; do node --input-type=module --check < "$script"; done
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+      - uses: actions/upload-pages-artifact@v5.0.1
         with:
           path: public
 
@@ -57,4 +61,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        uses: actions/deploy-pages@v5.0.1

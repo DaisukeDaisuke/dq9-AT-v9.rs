@@ -21,7 +21,9 @@ pub(super) struct Capture {
     accepted: Set<usize>,
     events: Map<i64, Vec<Sight>>,
     cues: Vec<Cue>,
-    images: Vec<Image>,
+    // Raw images are needed only for the optional colour-onset diagnostic.
+    // An exhausted image cache must not end enemy or AT tracking.
+    images: Option<Vec<Image>>,
     pending: Vec<Image>,
     samples: Samples,
     dense: Samples,
@@ -30,6 +32,7 @@ impl Capture {
     pub(super) fn new(west: West, cut: Cue, limit: Option<i64>) -> Self {
         Self {
             west: Some(west),
+            images: Some(vec![]),
             exit: vec![cut],
             info: json!({}),
             limit,
@@ -46,7 +49,6 @@ impl Capture {
             self.ready = name != Some("D04M02");
             return Ok(());
         }
-        ensure!(f - self.exit[0].f < 35 * 30, "missing_hall_transfer");
         let prev = self.route.last().map_or("F06", |x| x.0);
         if let Some(key) = name
             && key != "dark"
@@ -98,26 +100,78 @@ impl Capture {
                 }
             }
         }
-        self.images.push(image);
+        if let Some(images) = &mut self.images {
+            if (images.len() + 1) * size_of_val(image.data.as_slice()) <= 256 * 1024 * 1024 {
+                images.push(image);
+            } else {
+                self.images = None;
+            }
+        }
         self.dense.insert(f, measurements);
-        hits.iter()
-            .map(
-                |h| json!({"x":h.foot[0],"y":h.foot[1],"xywh":h.xywh,"bound":h.species.as_slice()}),
-            )
-            .collect()
+        spots(&hits)
     }
 }
+fn spots(hits: &[Hit]) -> Vec<Value> {
+    hits.iter()
+        .map(|h| json!({"x":h.foot[0],"y":h.foot[1],"xywh":h.xywh,"bound":h.species.as_slice()}))
+        .collect()
+}
+fn hall_pin(marker: Option<Marker>, scale: i64) -> Option<[i64; 2]> {
+    marker
+        .filter(|p| p.iter().all(|[lo, hi]| (hi - lo) * scale <= 12 * Q * Q))
+        .map(|p| p.map(|[lo, hi]| mul((lo + hi).div_euclid(2), scale) / Q))
+}
 impl Survey {
+    pub(crate) fn prepare_hall(&mut self, rom: &Rom) -> Result<()> {
+        if self.matcher.is_none() {
+            let ids = rom
+                .zone(7402)?
+                .groups
+                .iter()
+                .flat_map(|g| g.entries.iter().filter(|x| x.1 > 0).map(|x| x.0))
+                .collect();
+            self.matcher = Some((Bank::new(rom, &ids, 0.65)?, ids));
+        }
+        Ok(())
+    }
+    // Independent observation, not a continuation of the AT graph. Each job
+    // can run on any worker. Only the ordered reader owns the title cache.
+    pub(crate) fn watch(&self, title: &Value, rgba: &[u8]) -> Result<Value> {
+        ensure!(rgba.len() == 512 * 192 * 4, "invalid shrine image");
+        let keys = title["keys"].as_array();
+        let (name, marker, origin) = if keys.is_some_and(|a| a.iter().any(|k| k == "D04M03")) {
+            (Some("D04M03"), None, None)
+        } else if keys.is_some_and(|a| {
+            a.iter()
+                .any(|k| k.as_str().is_some_and(|s| s.starts_with("D04")))
+        }) {
+            locate(&self.maps, title, &screen(rgba, 0))
+        } else {
+            (None, None, None)
+        };
+        let pin = hall_pin(marker, self.maps["D04M02"].scale);
+        let pin_screen = origin.zip(pin).map(|(o, p)| [o[0] + p[0], o[1] + p[1]]);
+        let hits = if name == Some("D04M02") {
+            let (bank, ids) = self.matcher.as_ref().ok_or("prepare hall first")?;
+            spots(&bank.locate(&screen(rgba, 1024), ids))
+        } else {
+            vec![]
+        };
+        Ok(json!({"map":name,"pin_screen":pin_screen,"pin":pin,"spots":hits}))
+    }
     pub(super) fn hall_frame(&mut self, rom: &Rom, pts: f64, rgba: &[u8]) -> Result<Value> {
         let f = self.clip.n;
         let top = screen(rgba, 0);
         let bottom = screen(rgba, 1024);
         let sample = f % 3 == 0;
         let title = if sample {
-            self.title(&top)
+            self.frame_title(pts, &top)
         } else {
             Value::Null
         };
+        if self.matcher.is_none() && self.hall.as_ref().is_some_and(|h| h.route.len() == 2) {
+            self.prepare_hall(rom)?;
+        }
         let capture = self.hall.as_mut().unwrap();
         ensure!(!capture.ready, "hall already ended");
         self.clip.n += 1;
@@ -167,21 +221,8 @@ impl Survey {
                     self.clip.entry["kind"] == "walk",
                     &mut capture.info,
                 )?);
-                if self.matcher.is_none() {
-                    let ids = rom
-                        .zone(7402)?
-                        .groups
-                        .iter()
-                        .flat_map(|g| g.entries.iter().filter(|x| x.1 > 0).map(|x| x.0))
-                        .collect();
-                    self.matcher = Some((Bank::new(rom, &ids, 0.65)?, ids));
-                }
             }
-            ensure!(f - first < 1800, "hall_frame_budget");
-            let scale = self.maps["D04M02"].scale;
-            let pin = marker
-                .filter(|p| p.iter().all(|[lo, hi]| (hi - lo) * scale <= 12 * Q * Q))
-                .map(|p| p.map(|[lo, hi]| mul((lo + hi).div_euclid(2), scale) / Q));
+            let pin = hall_pin(marker, self.maps["D04M02"].scale);
             if let (Some(offset), Some(pin)) = (origin, pin) {
                 pin_screen = Some([0, 1].map(|i| offset[i] + pin[i]));
             }
@@ -199,7 +240,7 @@ impl Survey {
                 let matcher = self.matcher.as_ref().unwrap();
                 for image in std::mem::take(&mut capture.pending) {
                     between.push(capture.observe(
-                        first + capture.images.len() as i64,
+                        first + capture.dense.len() as i64,
                         image,
                         matcher,
                         false,
@@ -232,7 +273,10 @@ impl Survey {
                     h.limit.is_none_or(|n| n == end - h.route[2].1),
                     "short_hall_horizon"
                 );
-                h.cues.truncate(h.images.len());
+                h.cues.truncate(h.dense.len());
+                if h.images.is_none() {
+                    h.info["pulse"] = json!({"conditional":true,"status":"UNRESOLVED","reason":"image_memory_budget"});
+                }
                 let checkpoints = h.events.keys().copied().collect();
                 let clip =
                     HallClip::new(self.clip.start, h.images, h.samples, h.dense, checkpoints)?;
@@ -275,7 +319,7 @@ mod tests {
             skipped.transition(6, Some("D04M02")).unwrap_err(),
             "unexpected_shrine_route"
         );
-        assert!(start().transition(1050, Some("D04")).is_err());
+        start().transition(1050, Some("D04")).unwrap();
         let mut h = start();
         for (i, name) in ["dark", "D04", "D04M01", "D04M02", "D04M02"]
             .into_iter()
@@ -285,9 +329,9 @@ mod tests {
             assert!(!h.ready);
         }
         assert_eq!(h.route, [("D04", 6), ("D04M01", 9), ("D04M02", 12)]);
-        h.transition(1209, Some("D04M02")).unwrap();
+        h.transition(3609, Some("D04M02")).unwrap();
         assert!(!h.ready);
-        h.transition(1212, Some("dark")).unwrap();
+        h.transition(3612, Some("dark")).unwrap();
         assert!(h.ready);
     }
 }

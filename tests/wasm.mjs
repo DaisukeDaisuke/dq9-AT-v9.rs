@@ -73,6 +73,11 @@ if (rom) {
   run({op:'survey',video:'unknown.mp4'});
   const blank=new Uint8Array(512*192*4);
   run({op:'passage_start',start:0});
+  assert.throws(()=>engine.watch_title(0,blank.subarray(0,18)));
+  assert.throws(()=>engine.watch('null',blank.subarray(0,18)));
+  assert.equal(engine.watch_title(0,blank),'null');
+  run({op:'prepare_hall'});
+  assert.deepEqual(JSON.parse(engine.watch('null',blank)),{map:null,pin:null,pin_screen:null,spots:[]});
   engine.passage_frame(0,blank);
   engine.passage_frame(2/30,blank);
   assert.equal(run({op:'passage_solve',continue_hall:true}).reason,'capture_cadence');

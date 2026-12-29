@@ -255,7 +255,7 @@ struct Context<'a> {
 pub(crate) struct Clip {
     samples: Events,
     dense: Events,
-    images: Vec<vision::Image>,
+    images: Option<Vec<vision::Image>>,
     checkpoints: Set<i64>,
     pub start: f64,
     pub end: i64,
@@ -263,7 +263,7 @@ pub(crate) struct Clip {
 impl Clip {
     pub fn new(
         start: f64,
-        images: Vec<vision::Image>,
+        images: Option<Vec<vision::Image>>,
         samples: Samples,
         dense: Samples,
         mut checkpoints: Set<i64>,
@@ -316,7 +316,7 @@ pub(crate) fn route(
         epochs: &[],
         graph_budget: 500_000,
     };
-    ctx.compare(run, samples, Some(dense), Some(&images))
+    ctx.compare(run, samples, Some(dense), images.as_deref())
 }
 impl Context<'_> {
     fn compare(

@@ -78,8 +78,8 @@ function message(s,data){
   }
   if(data.row){
     const r=data.row;
-    progress(`${s.stream?'ライブ':'録画'} ${r.pts.toFixed(2)} 秒｜${r.title??(r.map==='dark'?'暗転':'地名を確認中')}${data.gaps?`｜欠測 ${data.gaps}`:''}`);
-    preview(r,data.pixels,data.passage);
+    if(!data.archive)progress(`${s.stream?'ライブ':'録画'} ${r.pts.toFixed(2)} 秒｜${r.title??(r.map==='dark'?'暗転':'地名を確認中')}${data.gaps?`｜欠測 ${data.gaps}`:''}`);
+    preview(r,data.pixels,data.passage,data.archive);
   }
   if(data.report){
     report(data.report);

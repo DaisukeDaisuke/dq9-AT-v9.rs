@@ -87,20 +87,20 @@ fn bits(g: &Graph, lanes: &Lanes) -> Bits {
     union(lanes.values().map(|r| g.bits(r)))
 }
 pub(crate) fn project<K>(g: &Graph, lanes: &Map<K, Rows>) -> Result<Value> {
-    let mut todo = vec![];
+    // Parents always precede children, including after Graph::retain. Drain
+    // in reverse topological order: intersection and shift distribute over
+    // union. Never combine different nodes or different west tail lanes.
+    let mut todo = Map::<(Id, Option<usize>), Bits>::new();
     for &n in lanes.values().flat_map(|r| r.values()) {
-        todo.push((n, g[n].bits.clone(), None))
-    }
-    let mut seen = Map::<(Id, Option<usize>), Bits>::new();
-    let mut cuts = Map::<_, (Bits, Set<usize>, Set<usize>)>::new();
-    while let Some((id, b, mut tail)) = todo.pop() {
-        let done = seen.entry((id, tail)).or_default();
-        let b = b.minus(done);
-        if b.is_zero() {
-            continue;
+        if !g[n].bits.is_zero() {
+            todo.insert((n, None), g[n].bits.clone());
         }
-        *done |= &b;
-        ensure!(seen.len() <= 500_000, "route_feedback_budget");
+    }
+    let mut cuts = Map::<_, (Bits, Set<usize>, Set<usize>)>::new();
+    let mut processed = 0;
+    while let Some(((id, mut tail), b)) = todo.pop_last() {
+        processed += 1;
+        ensure!(processed <= 500_000, "route_feedback_budget");
         // The single tail join marks the original +540 cut, not the exit.
         if g[id].boundary.is_some()
             && let Some(lane) = tail.take()
@@ -126,7 +126,8 @@ pub(crate) fn project<K>(g: &Graph, lanes: &Map<K, Rows>) -> Result<Value> {
                 }
                 via = Some(lane);
             }
-            todo.push((e.parent, prior, via))
+            debug_assert!(e.parent < id);
+            *todo.entry((e.parent, via)).or_default() |= &prior;
         }
     }
     let mut report = json!({});

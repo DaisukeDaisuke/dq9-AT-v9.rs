@@ -103,6 +103,35 @@ fn bounded_registration_matches_exhaustive_ncc() {
     assert!(register(&map, &noise).0 <= 0.53);
 }
 
+#[test]
+#[ignore = "requires DQ9_ROM"]
+fn hall_camera_past_both_edges() {
+    let bytes = std::fs::read(std::env::var("DQ9_ROM").unwrap()).unwrap();
+    let rom = Rom::load(&bytes).unwrap();
+    let maps = rom::maps::maps(&rom).unwrap();
+    let hall = &maps["D04M02"];
+    // The visible 224 px ROI extends more than 64 px past either edge.
+    // Padding must not shift the world position of the marker.
+    for dx in [-88i64, 96] {
+        let left = (HALL_PAD as i64 + dx - 16) as usize;
+        let mut top = hall.image.crop([left, HALL_PAD, 256, 192]);
+        for y in 103..108 {
+            for x in 110..115 {
+                top.data[y * 256 + x] = [0; 3];
+            }
+        }
+        let (name, pin, origin) = locate(&maps, &json!({"keys":["D04M02"]}), &top);
+        assert_eq!(name, Some("D04M02"));
+        let offset = origin.unwrap();
+        assert_eq!(offset, [16 - dx + hall.origin[0], hall.origin[1]]);
+        let bounds = pin.unwrap();
+        for (i, expected) in [112, 105].into_iter().enumerate() {
+            let target = lower(expected - offset[i], hall.scale);
+            assert!((bounds[i][0]..=bounds[i][1]).contains(&target));
+        }
+    }
+}
+
 // Optional native timing split on newly decoded pictures. Never reads a
 // recognition report, position, route ledger or AT result as a fixture.
 #[test]

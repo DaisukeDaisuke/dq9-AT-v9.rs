@@ -11,6 +11,7 @@ pub(crate) use prism::Spot;
 #[cfg(test)]
 mod tests;
 use matcher::{Bank, Hit};
+use rom::maps::HALL_PAD;
 type Pixel = [u8; 3];
 type Rect = [usize; 4];
 pub struct Image {
@@ -507,7 +508,8 @@ impl Mini {
         if pts.is_empty() {
             return None;
         }
-        let shift = if hall { [dx + 64, dy + 160] } else { [dx, dy] };
+        let pad = if hall { HALL_PAD as i64 } else { 0 };
+        let shift = [dx + pad, dy + pad];
         Some([0, 1].map(|k| {
             let offset = (shift[k] + self.origin[k]) as f64;
             let a = pts
@@ -566,8 +568,10 @@ fn locate(
                 } else {
                     m.marker(top, name == "D04M02", x, y)
                 },
-                (name == "D04M02")
-                    .then_some([80 - x as i64 + m.origin[0], 178 - y as i64 + m.origin[1]]),
+                (name == "D04M02").then_some([
+                    16 + HALL_PAD as i64 - x as i64 + m.origin[0],
+                    18 + HALL_PAD as i64 - y as i64 + m.origin[1],
+                ]),
             );
         }
     }

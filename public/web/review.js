@@ -1,5 +1,5 @@
 const el=id=>document.getElementById(id);
-const names={M03:'ベクセリア',F05:'東ベクセリア',F06:'西ベクセリア',D04:'ふういんのほこら',D04M01:'ほこら・入口',D04M02:'ほこら・広間'};
+const names={M03:'ベクセリア',F05:'東ベクセリア',F06:'西ベクセリア',D04:'ふういんのほこら',D04M01:'ほこら・入口',D04M02:'ほこら・広間',D04M03:'ほこら・地下1階'};
 const time=t=>`${Math.floor(t/60)}:${(t%60).toFixed(2).padStart(5,'0')}`;
 const frame=document.createElement('canvas');frame.width=512;frame.height=192;
 const paint=frame.getContext('2d',{alpha:false});
@@ -31,9 +31,9 @@ function show(row,image){
   el('frameTime').textContent=`${time(row.pts)}　${names[row.map]??row.title??''}`;
   el('reading').textContent=row.spots.length?`敵 ${row.spots.length} 体の候補　${row.spots.map(species).join(' ・ ')}`:'';
 }
-export function preview(row,pixels,passage){
-  imageToken++;
-  paint.putImageData(new ImageData(pixels,512,192),0,0);show(row,frame);
+export function preview(row,pixels,passage,archive){
+  paint.putImageData(new ImageData(pixels,512,192),0,0);
+  if(!archive){imageToken++;show(row,frame);}
   if(row.spots.length){
     shots.push({row,passage,url:frame.toDataURL('image/jpeg',.86)});
     if(shots.length>2400)shots.shift();
@@ -81,6 +81,8 @@ const advice={
   ambiguous_reentry:'東から西への移動を1回だけ含む録画を選んでください。',
   missing_hall_transfer:'広間まで続く映像を選んでください。',
   no_repeated_hall_match:'広間で敵が続けて映る区間を選んでください。',
+  capture_queue:'AT 照合に遅れが出ました。録画で再確認してください。',
+  image_memory_budget:'出現時刻用の画像を保持できませんでした。',
 };
 function resultText(r,place=''){
   if(r.status==='SUPPORTED')return `候補 ${r.count.toLocaleString()} 件`+(r.count<=12?'：'+r.current.join('、'):'');
@@ -163,7 +165,14 @@ function selectPassage(){
   if(branch.retrospective?.F05)line(`西の観測とも一致する東の退出時の候補：${branch.retrospective.F05.count} 件`);
   if(r.gaps)line(`欠測 ${r.gaps} 枚`);
   if(r.axis_retry)line('グラフは位置の一部を保留した参考結果');
-  selection=shots.filter(s=>s.passage===r.passage);
+  if(r.hallGaps)line(`ほこらでの欠測 ${r.hallGaps} 枚`);
+  const rooms=r.observation?.rooms??[];
+  if(rooms.length){
+    line(`広間の観測：${time(rooms[0].first)} 〜 ${time(rooms.at(-1).last)}　連続区間 ${rooms.length} 件`);
+    if(rooms.length>1 && branch.hall)line('広間の AT は最初の連続区間で照合。中断後はピンと敵を観測。');
+  }
+  if(r.observation?.exit)line(`退出：${time(r.observation.exit.pts)}　${r.observation.exit.title}`);
+  selection=shots.filter(s=>s.passage===r.passage).sort((a,b)=>a.row.pts-b.row.pts);
   el('review').hidden=!selection.length || el('choice').disabled;
   el('scrub').max=Math.max(0,selection.length-1);el('scrub').value=el('scrub').max;
   if(!el('review').hidden)reviewShot();

@@ -1,12 +1,15 @@
 //! Read only the title bitmap stream and the four minimaps used by live.Route.
 use super::*;
 use crate::vision::{Image, Mini};
+// Scrolling near either side of the hall exposes more than 64 px of
+// parchment. Cover the full distance from the party pin to the ROI edges.
+pub(crate) const HALL_PAD: usize = 160;
 fn obg(b: &[u8], hall: bool, raw: bool) -> Result<Image> {
     let w = byte(b, 0)?;
     let h = byte(b, 1)?;
     let count = word(b, 4)?;
     ensure!(byte(b, 2)? == 0 && count <= 1024, "invalid minimap");
-    let (dx, dy) = if hall { (64, 160) } else { (0, 0) };
+    let (dx, dy) = if hall { (HALL_PAD, HALL_PAD) } else { (0, 0) };
     let mut out = Image::new(w * 8 + 2 * dx, h * 8 + 2 * dy, [75, 154, 202]);
     for i in 0..w * h {
         let v = u16at(b, 40 + 32 * count + i * 2)?;
