@@ -101,11 +101,29 @@ async function flushOne(){
   }else grid.room=null;
   display(row,pixels);
 }
+// Resume from the first unqueued picture as soon as the solver catches up,
+// not at the exit. Never pass the preview or read into the next visit.
+async function catchUp(pts,f){
+  await grid.lastTail;
+  if(grid.closed)return;
+  let last=f-1;
+  await decode(grid.file,grid.source,{start:pts},async(frame,time)=>{
+    const bin=Math.floor((time-grid.start)*30+0.49998);
+    if(bin<=last)return false;
+    while(bin>grid.last && !grid.finished)await new Promise(resolve=>{grid.resume=resolve;});
+    if(bin>grid.last || grid.closed)return true;
+    last=bin;
+    feedTail(normalize(frame),time,bin);
+    await grid.lastTail;
+    return grid.closed;
+  });
+}
 async function watch(pixels,pts,f){
+  grid.resume?.();grid.resume=null;
   if(!grid.closed && !grid.replay){
     if(grid.pending<512)feedTail(pixels,pts,f);
     else if(live){grid.overflow=true;closeTail();}
-    else grid.replay={pts,f};
+    else {grid.replay=catchUp(pts,f);grid.replay.catch(fail);}
   }
   if(f%3!==0)return false;
   const title=engine.watch_title(pts,new Uint8Array(pixels.buffer));
@@ -124,22 +142,12 @@ async function watch(pixels,pts,f){
   if(grid.outstanding.length>=readers.length)await flushOne();
   return false;
 }
-async function finish(file,source){
+async function finish(){
+  grid.finished=true;grid.resume?.();
   while(grid.outstanding.length)await flushOne();
   if(!grid.west)beginWest();
+  await grid.replay;
   await grid.lastTail;
-  if(!grid.closed && grid.replay){
-    status('広間の AT 候補を照合中…');
-    let last=grid.replay.f-1;
-    await decode(file,source,{start:grid.replay.pts,stop:grid.previous+1e-6},async(frame,pts)=>{
-      const f=Math.floor((pts-grid.start)*30+0.49998);
-      if(f<=last)return false;
-      last=f;
-      feedTail(normalize(frame),pts,f);
-      await grid.lastTail;
-      return grid.closed;
-    });
-  }
   closeTail();
   await grid.hall;
   const r=await grid.west;
@@ -194,10 +202,10 @@ async function movie(file){
     const [a,b,anchor]=clip.window;
     await start(a,anchor,clip.shrine_visit);
     status(`通過区間 ${j+1} / ${clips.length} を解析中`);
-    grid.stop=b;
+    grid.stop=b;grid.file=file;grid.source=source;
     await decode(file,source,{start:a,stop:clips[j+1]?.window[0]},measure);
     if(!grid.frames)throw Error('動画フレームを復号できませんでした');
-    publish(await finish(file,source),j===clips.length-1);
+    publish(await finish(),j===clips.length-1);
   }
 }
 async function run({rom,file,initial}){

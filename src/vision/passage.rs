@@ -11,17 +11,19 @@ const RIGHT: Option<[usize; 2]> = Some([242, 250]);
 fn recording(video: &str, given: Option<u32>) -> Result<(Option<&'static str>, Option<u32>)> {
     let stem = video.rsplit_once('.').map_or(video, |p| p.0);
     for (id, key, expected) in [
-        ("SaCQBpX6PDA", "SaCQ", Some(0x32741)),
-        ("Qi6UnPUTap8", "Qi6", Some(0x3276c)),
-        ("_xFMGe-sMAA", "xFM", Some(0x32741)),
-        ("D-uw5B9n3_8", "D-uw", None),
+        ("SaCQBpX6PDA", Some("SaCQ"), Some(0x32741)),
+        ("Qi6UnPUTap8", Some("Qi6"), Some(0x3276c)),
+        ("_xFMGe-sMAA", Some("xFM"), Some(0x32741)),
+        ("D-uw5B9n3_8", Some("D-uw"), None),
+        // Not in the calibration set: keep all four colour histograms.
+        ("6oVqqZwrR-s", None, Some(0x3276c)),
     ] {
         if stem.ends_with(&format!("[{id}]")) {
             ensure!(
                 expected.is_none() || given.is_none() || given == expected,
                 "seed conflicts with the supplied recording ID"
             );
-            return Ok((Some(key), expected.or(given)));
+            return Ok((key, expected.or(given)));
         }
     }
     Ok((None, given))
@@ -677,8 +679,12 @@ mod tests {
             Some(0x32741)
         );
         assert!(recording("[Qi6UnPUTap8].mp4", Some(1)).is_err());
+        let video = "【今日こそ完走したい】DQ9一人旅RTA [6oVqqZwrR-s].mp4";
+        assert_eq!(recording(video, None).unwrap(), (None, Some(0x3276c)));
+        assert!(recording(video, Some(0x32741)).is_err());
         for name in [
             "test-SaCQ.mp4",
+            "[6oVqqZwrR-s] edit.mp4",
             "[SaCQBpX6PDA] edit.mp4",
             "[D-uw5B9n3_8].mp4",
         ] {
