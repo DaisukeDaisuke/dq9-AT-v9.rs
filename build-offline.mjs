@@ -8,7 +8,8 @@ function replace(source,match,replacement){
   return source.replace(match,()=>replacement);
 }
 const body=name=>replace(read(`web/${name}.js`),"import init,{Engine} from '../pkg/dq9_at.js';",'');
-const auto=replace(replace(body('auto'),"import {openMP4,decode} from './mp4.js';",''),
+const runner=replace(body('auto'),"import {gpuScaler} from './scale.js';",read('web/scale.js'));
+const auto=replace(replace(runner,"import {openMP4,decode} from './mp4.js';",''),
   "new Worker(new URL('./compute.js',import.meta.url),{type:'module'})", "new Worker(computeURL,{name:'compute'})");
 const worker=`function boot(){
 ${read('pkg/dq9_at.js')}

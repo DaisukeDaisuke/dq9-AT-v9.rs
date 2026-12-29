@@ -1,7 +1,7 @@
 import {preview,report,resetReview,finishReview} from './review.js';
 const $=id=>document.getElementById(id);
 const progress=t=>{$('progress').textContent=t;};
-const controls=['rom','movie','initial','gap','camera','share','process'];
+const controls=['rom','movie','scaling','initial','gap','camera','share','process'];
 let session;
 function halt(message){
   const s=session;session=null;
@@ -72,6 +72,7 @@ function message(s,data){
   if(data.error){fail(data.error);return;}
   if(data.ack){s.pending--;return;}
   if(data.message)progress(data.message);
+  if(data.scaler)$('scaler').textContent=`縮小：${data.scaler}`;
   if(data.initialized){
     const hint=data.seed===null?'初期 seed 不明・観測のみ':`初期 seed 0x${data.seed.toString(16)}`;
     $('reading').textContent=hint;
@@ -99,7 +100,7 @@ async function begin(mode){
   const s=session={worker,pending:0,last:-1};
   for(const id of controls)$(id).disabled=true;
   $('cancel').disabled=false;
-  resetReview();
+  resetReview();$('scaler').textContent='';
   progress(file?'準備中…':'映像へのアクセス許可を待っています…');
   worker.onmessage=e=>message(s,e.data);
   worker.onerror=e=>{if(session===s)fail(e.message||'Worker を読み込めません');};
@@ -110,7 +111,7 @@ async function begin(mode){
       if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
       s.stream=stream;
     }
-    worker.postMessage({rom,file,initial:$('initial').value.trim(),gap:Number($('gap').value)});
+    worker.postMessage({rom,file,webgpu:$('scaling').value==='gpu',initial:$('initial').value.trim(),gap:Number($('gap').value)});
   }catch(e){if(session===s)fail(e);}
 }
 $('process').onclick=()=>begin('movie');

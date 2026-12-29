@@ -61,6 +61,7 @@ class Worker extends Thread {
 }
 class OffscreenCanvas {getContext(){return {};}}
 `+script('auto').replace("import {openMP4,decode} from './mp4.js';",'')
+  .replace("import {gpuScaler} from './scale.js';",'')
   .replace("new URL('./compute.js',import.meta.url)","'compute'");
 const worker=new Worker(new URL(url(main)),{workerData:gates});
 try{

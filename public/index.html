@@ -26,7 +26,10 @@ input[type=range]{width:100%;accent-color:var(--teal);padding:0}#verdict,#hallVe
 <small id="gapNote">録画・ライブ共通。復帰後の照合に使う仮定で、実際の消費数や戦闘時間に比例した値ではありません。</small>
 <hr>
 <label>録画ファイル<input id="movie" type="file" accept="video/mp4,.mp4,.m4v,.mov"></label>
+<label>録画の縮小方式<select id="scaling"><option value="canvas">Canvas（従来互換）</option><option value="gpu">WebGPU（面積平均）</option></select></label>
+<small>WebGPU は環境により認識結果が変わります。非対応時は Canvas を使います。</small>
 <button id="process">録画を解析</button>
+<small id="scaler"></small>
 <hr>
 <h2>ライブで調べる</h2><small>町を出る前、またはルーラの行き先を選ぶ前に開始し、広間を出るまで映してください。</small>
 <div class="controls"><button id="share">画面共有</button><button id="camera">カメラ</button></div>

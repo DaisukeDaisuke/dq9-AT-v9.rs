@@ -178,20 +178,26 @@ export async function openMP4(file){
 }
 // Back pressure includes already decoded VideoFrames, not just decodeQueueSize.
 // Deliver in presentation order. Frame ownership only lasts for the callback.
-export async function decode(file,source,{start=0,stop=Infinity,index=false},consume,progress){
+export async function decode(file,source,{start=0,stop=Infinity,index=false,prepare},consume,progress){
   const {groups,config}=source;
   if(!globalThis.VideoDecoder || !(await VideoDecoder.isConfigSupported(config)).supported)bad(`このブラウザは ${config.codec} の WebCodecs 非対応です。HTTPS または localhost の Chrome / Edge をお試しください`);
   let failure,done=false;
-  const frames=[];
+  const frames=[],ready=[];
   const decoder=new VideoDecoder({output:f=>frames.push(f),error:e=>{failure=e;}});
   decoder.configure(config);
   async function drain(){
     while(frames.length && !done){
-      const frame=frames.shift();
+      // Overlap GPU readbacks only for pictures already delivered by the
+      // decoder. Never wait for future frames or reorder presentation.
+      if(prepare)while(ready.length<Math.min(3,frames.length)){
+        const next=frames[ready.length],time=next.timestamp/1e6;
+        ready.push(time>=start-1e-6 && time<stop?prepare(next,time):null);
+      }
+      const frame=frames.shift(),prepared=prepare?ready.shift():null;
       try{
         const pts=frame.timestamp/1e6;
         if(pts>=stop){done=true;return;}
-        if(pts>=start-1e-6 && await consume(frame,pts)){done=true;return;}
+        if(pts>=start-1e-6 && await consume(frame,pts,prepared)){done=true;return;}
       }finally{frame.close();}
     }
     if(failure)throw failure;

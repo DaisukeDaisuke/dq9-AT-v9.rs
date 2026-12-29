@@ -74,6 +74,7 @@ pub fn layers(rom: &Rom, raw: bool) -> Result<Map<String, Mini>> {
         maps.insert(
             name.into(),
             Mini {
+                hall: Default::default(),
                 image,
                 origin: [-8 * (off[0] + x), -8 * (off[1] + z)],
                 scale,

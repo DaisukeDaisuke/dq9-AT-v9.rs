@@ -131,6 +131,8 @@ pub struct Mini {
     pub image: Image,
     pub origin: [i64; 2],
     pub scale: i64,
+    // Only populated on the immutable scrolling ROM map, never on video.
+    pub(crate) hall: std::cell::OnceCell<HallTemplates>,
 }
 pub struct Title {
     label: String,
@@ -258,14 +260,83 @@ fn register(image: &Image, t: &Image) -> (f64, usize, usize) {
 fn register_except(image: &Image, t: &Image, skip: Option<(usize, usize)>) -> (f64, usize, usize) {
     register_above(image, t, skip, -1.)
 }
-// In the two equal-title rooms a rejected score is not consumed. In
-// particular, there is no need to find the best *losing* M01 shift on
-// every M02 frame. Keep the original bound, score and tie break.
+fn summed_areas(image: &Image) -> Vec<[i64; 4]> {
+    let stride = image.w + 1;
+    let mut sums = vec![[0i64; 4]; stride * (image.h + 1)];
+    for y in 0..image.h {
+        let mut row = [0; 4];
+        for x in 0..image.w {
+            let p = image.at(x, y);
+            for j in 0..3 {
+                row[j] += p[j] as i64;
+                row[3] += (p[j] as i64).pow(2)
+            }
+            let k = y * stride + x + 1;
+            sums[k + stride] = std::array::from_fn(|i| row[i] + sums[k][i])
+        }
+    }
+    sums
+}
+fn area(sums: &[[i64; 4]], a: usize, w: usize, dy: usize) -> [f64; 4] {
+    let b = a + dy;
+    [0, 1, 2, 3].map(|i| (sums[b + w][i] - sums[b][i] - sums[a + w][i] + sums[a][i]) as f64)
+}
+// Channel sums and the norm of the zero-mean residual at every tile origin.
+fn projected(image: &Image, sums: &[[i64; 4]], w: usize, h: usize) -> Vec<[f64; 4]> {
+    let stride = image.w + 1;
+    let mut tiles = vec![[0.; 4]; stride * (image.h + 1 - h)];
+    for y in 0..=image.h - h {
+        for x in 0..=image.w - w {
+            let a = y * stride + x;
+            let [u, v, r, sq] = area(sums, a, w, h * stride);
+            let rem = (sq - (u * u + v * v + r * r) / (w * h) as f64)
+                .max(0.)
+                .sqrt();
+            tiles[a] = [u, v, r, rem];
+        }
+    }
+    tiles
+}
+pub(crate) struct HallTemplates {
+    sums: Vec<[i64; 4]>,
+    coarse: Vec<[f64; 4]>,
+    fine: Vec<[f64; 4]>,
+    last: std::cell::Cell<Option<(usize, usize)>>,
+}
+impl Mini {
+    fn hall_match(&self, top: &Image) -> (f64, usize, usize) {
+        let t = top.crop([16, 18, 224, 152]);
+        let image = &self.image;
+        if image.w < t.w || image.h < t.h {
+            return (-1., 0, 0);
+        }
+        let templates = self.hall.get_or_init(|| {
+            let sums = summed_areas(image);
+            HallTemplates {
+                // 7 x 4 equal blocks cover the entire 224 x 152 window.
+                coarse: projected(image, &sums, 32, 38),
+                fine: projected(image, &sums, 8, 8),
+                sums,
+                last: Default::default(),
+            }
+        });
+        match_templates(image, &t, None, 0.53, Some(templates))
+    }
+}
 fn register_above(
     image: &Image,
     t: &Image,
     skip: Option<(usize, usize)>,
     floor: f64,
+) -> (f64, usize, usize) {
+    match_templates(image, t, skip, floor, None)
+}
+fn match_templates(
+    image: &Image,
+    t: &Image,
+    skip: Option<(usize, usize)>,
+    floor: f64,
+    hall: Option<&HallTemplates>,
 ) -> (f64, usize, usize) {
     if image.w < t.w || image.h < t.h {
         return (-1., 0, 0);
@@ -287,64 +358,76 @@ fn register_above(
     if var <= 0. {
         return best;
     }
-    // Summed areas provide mean and norm without rescanning the window.
     let stride = image.w + 1;
-    let mut sums = vec![[0i64; 4]; stride * (image.h + 1)];
-    for y in 0..image.h {
-        let mut row = [0; 4];
-        for x in 0..image.w {
-            let p = image.at(x, y);
-            for j in 0..3 {
-                row[j] += p[j] as i64;
-                row[3] += (p[j] as i64).pow(2)
-            }
-            let k = y * stride + x + 1;
-            sums[k + stride] = std::array::from_fn(|i| row[i] + sums[k][i])
+    let scratch;
+    let sums = if let Some(cache) = hall {
+        &cache.sums
+    } else {
+        scratch = summed_areas(image);
+        &scratch
+    };
+    let score_at = |x: usize, y: usize, denom: f64, bias: f64| {
+        let mut dot = 0u64;
+        for j in 0..t.h {
+            let k = (y + j) * image.w + x;
+            let row = &image.data[k..k + t.w];
+            let refrow = &t.data[j * t.w..(j + 1) * t.w];
+            dot += row
+                .as_flattened()
+                .iter()
+                .zip(refrow.as_flattened())
+                .map(|(&x, &y)| x as u64 * y as u64)
+                .sum::<u64>();
         }
+        (dot as f64 - bias) / denom
+    };
+    // Test the previous ROM template first. This is a lower bound on the
+    // winning score, not permission to accept a stale scroll or marker.
+    let last = hall.and_then(|cache| cache.last.get());
+    if let Some((x, y)) = last {
+        let [b, g, r, ss] = area(sums, y * stride + x, t.w, t.h * stride);
+        let norm = ss - (b * b + g * g + r * r) / n;
+        let bias = mean[0] * b + mean[1] * g + mean[2] * r;
+        best = (score_at(x, y, (var * norm).sqrt(), bias), x, y);
     }
     // A padded hall has >54,000 shifts. Bound the SAME normalized
     // correlation using disjoint tile means and Cauchy-Schwarz on each
     // zero-mean residual. Only discard shifts that cannot win; never round
     // a position to a tile or replace the pixel-level objective.
-    // On the two room maps, refine the same bound with 8x8 tiles. A
+    // On the two room maps, refine with 4x4 or 8x8 tiles. A
     // partial sum of squared differences between the normalized tile
     // means and residual lengths is <= 2-2*NCC. Never use the bound as
     // the score. Compute each overlapping image tile once per picture.
     let refine = floor > 0. && t.w.is_multiple_of(8) && t.h.is_multiple_of(8);
-    let mut tiles = vec![];
+    let tile = if hall.is_some() { 8 } else { 4 };
+    let side = tile as f64;
+    let inv_side = 1. / side;
+    let local_tiles;
+    let mut tiles: &[[f64; 4]] = &[];
     let mut reference = vec![];
     if refine {
-        tiles.resize(sums.len(), [0.; 4]);
-        for y in 0..=image.h - 8 {
-            for x in 0..=image.w - 8 {
-                let a = y * stride + x;
-                let b = a + 8 * stride;
-                let [u, v, w, sq] = [0, 1, 2, 3]
-                    .map(|i| (sums[b + 8][i] - sums[b][i] - sums[a + 8][i] + sums[a][i]) as f64);
-                tiles[a] = [
-                    u / 8.,
-                    v / 8.,
-                    w / 8.,
-                    (sq - (u * u + v * v + w * w) / 64.).max(0.).sqrt(),
-                ];
-            }
-        }
-        for y in (0..t.h).step_by(8) {
-            for x in (0..t.w).step_by(8) {
+        tiles = if let Some(cache) = hall {
+            &cache.fine
+        } else {
+            local_tiles = projected(image, sums, tile, tile);
+            &local_tiles
+        };
+        for y in (0..t.h).step_by(tile) {
+            for x in (0..t.w).step_by(tile) {
                 let mut s = [0.; 3];
                 let mut sq = 0.;
-                for j in y..y + 8 {
-                    for i in x..x + 8 {
+                for j in y..y + tile {
+                    for i in x..x + tile {
                         for (k, c) in t.at(i, j).into_iter().enumerate() {
                             s[k] += c as f64;
                             sq += (c as f64).powi(2);
                         }
                     }
                 }
-                let rem = (sq - s.iter().map(|x| x * x).sum::<f64>() / 64.)
+                let rem = (sq - s.iter().map(|x| x * x).sum::<f64>() / (side * side))
                     .max(0.)
                     .sqrt();
-                let [b, g, r] = [0, 1, 2].map(|i| (s[i] / 8. - 8. * mean[i]) / var.sqrt());
+                let [b, g, r] = [0, 1, 2].map(|i| (s[i] / side - side * mean[i]) / var.sqrt());
                 let v = [b, g, r, rem / var.sqrt()];
                 reference.push((
                     y * stride + x,
@@ -356,11 +439,11 @@ fn register_above(
         reference.sort_unstable_by_key(|v| std::cmp::Reverse(v.2));
     }
     let mut blocks = vec![];
-    let size = 32;
-    for y in (0..t.h).step_by(size) {
-        for x in (0..t.w).step_by(size) {
-            let w = size.min(t.w - x);
-            let h = size.min(t.h - y);
+    let height = if hall.is_some() { 38 } else { 32 };
+    for y in (0..t.h).step_by(height) {
+        for x in (0..t.w).step_by(32) {
+            let w = 32.min(t.w - x);
+            let h = height.min(t.h - y);
             let mut s = [0.; 3];
             let mut sq = 0.;
             for j in y..y + h {
@@ -392,10 +475,11 @@ fn register_above(
             if skip.is_some_and(|(u, v)| u.abs_diff(x) <= 4 && v.abs_diff(y) <= 4) {
                 continue;
             }
+            if last == Some((x, y)) {
+                continue;
+            }
             let a = y * stride + x;
-            let b = a + t.h * stride;
-            let [s0, s1, s2, ss] = [0, 1, 2, 3]
-                .map(|i| (sums[b + t.w][i] - sums[b][i] - sums[a + t.w][i] + sums[a][i]) as f64);
+            let [s0, s1, s2, ss] = area(sums, a, t.w, t.h * stride);
             let norm = ss - (s0 * s0 + s1 * s1 + s2 * s2) / n;
             if norm <= 0. {
                 continue;
@@ -403,61 +487,64 @@ fn register_above(
             let denom = (var * norm).sqrt();
             let bias = mean[0] * s0 + mean[1] * s1 + mean[2] * s2;
             let mut upper = 0.;
-            for &(offset, w, dy, inv, m, r) in &blocks {
-                let i = a + offset;
-                let j = i + dy;
-                let [b, g, red, sq] = [0, 1, 2, 3]
-                    .map(|c| (sums[j + w][c] - sums[j][c] - sums[i + w][c] + sums[i][c]) as f64);
-                let rem = (sq - inv * (b * b + g * g + red * red)).max(0.);
-                upper += m[0] * b + m[1] * g + m[2] * red + r * rem.sqrt();
+            if let Some(cache) = hall {
+                for &(offset, _, _, _, m, r) in &blocks {
+                    let [b, g, red, rem] = cache.coarse[a + offset];
+                    upper += m[0] * b + m[1] * g + m[2] * red + r * rem;
+                }
+            } else {
+                for &(offset, w, dy, inv, m, r) in &blocks {
+                    let [b, g, red, sq] = area(sums, a + offset, w, dy);
+                    let rem = (sq - inv * (b * b + g * g + red * red)).max(0.);
+                    upper += m[0] * b + m[1] * g + m[2] * red + r * rem.sqrt();
+                }
             }
             let bound = (upper - bias) / denom;
-            if bound + 1e-7 >= floor {
+            if bound + 1e-7 >= floor.max(best.0) {
                 candidates.push((bound, x, y, denom, bias));
             }
         }
     }
-    candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    // In the small entrance map nearly every shift passes the coarse
+    // bound. Traverse in image order to reuse overlapping fine tiles.
+    let sorted = !refine || hall.is_some();
+    if sorted {
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    }
     'candidate: for (upper, x, y, denom, bias) in candidates {
         if upper + 1e-7 < best.0 {
-            break;
+            if sorted {
+                break;
+            }
+            continue;
         }
         if refine {
             let a = y * stride + x;
             let b = a + t.h * stride;
             let scale = var.sqrt() / denom;
             let [ub, ug, ur] = [0, 1, 2].map(|i| {
-                (sums[b + t.w][i] - sums[b][i] - sums[a + t.w][i] + sums[a][i]) as f64 * (8. / n)
+                (sums[b + t.w][i] - sums[b][i] - sums[a + t.w][i] + sums[a][i]) as f64 * (side / n)
             });
             let limit = 2. - 2. * floor.max(best.0) + 1e-7;
             let mut error = 0.;
             for &(offset, [tb, tg, tr, tn], _) in &reference {
                 let [b, g, r, n] = tiles[a + offset];
-                error += ((b - ub) * scale - tb).powi(2)
-                    + ((g - ug) * scale - tg).powi(2)
-                    + ((r - ur) * scale - tr).powi(2)
+                error += ((b * inv_side - ub) * scale - tb).powi(2)
+                    + ((g * inv_side - ug) * scale - tg).powi(2)
+                    + ((r * inv_side - ur) * scale - tr).powi(2)
                     + (n * scale - tn).powi(2);
                 if error > limit {
                     continue 'candidate;
                 }
             }
         }
-        let mut dot = 0u64;
-        for j in 0..t.h {
-            let k = (y + j) * image.w + x;
-            let row = &image.data[k..k + t.w];
-            let refrow = &t.data[j * t.w..(j + 1) * t.w];
-            dot += row
-                .as_flattened()
-                .iter()
-                .zip(refrow.as_flattened())
-                .map(|(&x, &y)| x as u64 * y as u64)
-                .sum::<u64>()
-        }
-        let score = (dot as f64 - bias) / denom;
+        let score = score_at(x, y, denom, bias);
         if score > best.0 || (score == best.0 && (y, x) < (best.2, best.1)) {
             best = (score, x, y)
         }
+    }
+    if let Some(cache) = hall {
+        cache.last.set((best.0 > floor).then_some((best.1, best.2)));
     }
     best
 }
@@ -557,7 +644,7 @@ fn locate(
         let m = &maps[name];
         let (score, x, y) = match name {
             "D04M01" => register_above(top, &m.image, None, 0.53),
-            "D04M02" => register_above(&m.image, &top.crop([16, 18, 224, 152]), None, 0.53),
+            "D04M02" => m.hall_match(top),
             _ => register(&m.image, &roi),
         };
         if (name.starts_with('F') && score >= 0.75) || (name.starts_with('D') && score > 0.53) {

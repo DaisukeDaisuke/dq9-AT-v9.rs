@@ -30,6 +30,34 @@ try{
   // A hard reload bypasses the COI service worker, unlike a normal visit.
   await send('Page.reload');await sleep(1200);
   if(process.env.COI)assert(await js('crossOriginIsolated && !!navigator.serviceWorker.controller'));
+  if(process.env.CHECK_GPU){
+    // Exercise the real WGSL pipeline even on a software WebGPU adapter.
+    const check=async()=>{
+      const {createScaler}=await import('./web/scale.js');
+      const adapter=await navigator.gpu.requestAdapter();
+      const device=await adapter.requestDevice();
+      const scale=await createScaler(device);
+      const ctx=new OffscreenCanvas(1024,576).getContext('2d');
+      const frames=[];
+      for(const color of ['red','blue','lime']){
+        ctx.fillStyle='white';ctx.fillRect(0,0,1024,576);
+        ctx.fillStyle=color;ctx.fillRect(0,0,1024,384);
+        ctx.fillStyle='black';ctx.fillRect(0,0,1,2);
+        frames.push(new VideoFrame(ctx.canvas,{timestamp:0}));
+      }
+      try{
+        const pictures=await Promise.all(frames.map((f,i)=>scale(f,i===1)));
+        return pictures.map((p,i)=>{
+          const channel=[0,2,1][i];
+          return p.length===(i===1?256*18:512*192)*4 && p.every((v,j)=>{
+            const target=j%4===3?255:j%4!==channel?0:j<4?128:255;
+            return Math.abs(v-target)<=1;
+          });
+        });
+      }finally{for(const f of frames)f.close();device.destroy();}
+    };
+    assert.deepEqual(await js(`(${check})()`),[true,true,true]);
+  }
   await choose('#rom',rom);await choose('#movie',video);
   await click('process');await sleep(150);await click('cancel');assert.equal(await status(),'停止しました');
   if(process.env.SHARE){

@@ -1,10 +1,11 @@
 import init,{Engine} from '../pkg/dq9_at.js';
 import {openMP4,decode} from './mp4.js';
+import {gpuScaler} from './scale.js';
 
 // This worker owns decoding, timestamps and publication, never a DAG solve.
 // Each child runs its own Rust/Wasm instance; terminating the run also tears
 // down its children. The ordered solver mailbox preserves the original graph.
-let engine,live,seed,gap,ctx,grid,solver,visits=0,log=[],total=0,skipped=0;
+let engine,live,seed,gap,ctx,gpu,grid,solver,visits=0,log=[],total=0,skipped=0;
 const readers=[];
 const query=v=>JSON.parse(engine.query(JSON.stringify(v)));
 const status=message=>postMessage({message});
@@ -31,10 +32,37 @@ function publish(report,done=false,interim=false){
   postMessage({report,done,blob});
   if(!interim)log.push(line);
 }
-function normalize(frame,band=false){
+function prepareMovie(band=false){
+  if(!gpu)return;
+  let last=-Infinity;
+  return (frame,pts)=>{
+    const bin=band?pts:Math.floor((pts-grid.start)*30+0.49998);
+    if(!gpu || bin<=last)return null;
+    last=bin;
+    if(!band && grid.west && (grid.closed || grid.replay) && bin%3!==0)return null;
+    return gpu(frame,band).catch(()=>null);
+  };
+}
+async function normalize(frame,band=false,prepared){
   const w=frame.displayWidth,h=Math.round(w*3/8);
   if(w<512 || h>frame.displayHeight)throw Error('左右に上・下画面が並ぶ、幅512px以上の映像を指定してください');
-  ctx.drawImage(frame,0,0,w,h,0,0,512,192);
+  if(gpu){
+    const pixels=await (prepared??gpu(frame,band).catch(()=>null));
+    if(pixels)return pixels;
+    gpu=null;postMessage({scaler:'Canvas（WebGPU から切替）'});
+  }
+  // Crop before YUV conversion, not merely before getImageData. Leave
+  // a filter margin around the title and preserve the exact scale on
+  // both axes. Non-square pixels, rotation and odd crops use the full draw.
+  const width=w*5/8,height=h/6,rect=frame.visibleRect;
+  let strip;
+  if(band && width%2===0 && height%2===0 && rect?.width===w && rect.height===frame.displayHeight && !frame.rotation && !frame.flip){
+    try{strip=new VideoFrame(frame,{visibleRect:{x:rect.x,y:rect.y,width,height},displayWidth:width,displayHeight:height});}
+    catch{/* Some decoder surfaces do not support a cropped view. */}
+  }
+  if(strip){
+    try{ctx.drawImage(strip,0,0,width,height,0,0,320,32);}finally{strip.close();}
+  }else ctx.drawImage(frame,0,0,w,h,0,0,512,192);
   return ctx.getImageData(0,0,band?256:512,band?18:192).data;
 }
 async function start(start,anchor,shrine_visit='auto'){
@@ -178,7 +206,7 @@ async function catchUp(pts,f){
     while(bin>grid.last && !grid.finished)await new Promise(resolve=>{grid.resume=resolve;});
     if(bin>grid.last || grid.closed)return true;
     last=bin;
-    feedTail(normalize(frame),time,bin);
+    feedTail(await normalize(frame),time,bin);
     await grid.lastTail;
     return grid.closed;
   });
@@ -226,7 +254,7 @@ async function finish(){
   return r;
 }
 // At most one real picture per 30 Hz bin. Never manufacture missing images.
-async function measure(frame,pts){
+async function measure(frame,pts,prepared){
   if(!grid)await start(pts);
   const bin=()=>Math.floor((pts-grid.start)*30+0.49998);
   const i=bin(),previous=grid.previous;
@@ -240,7 +268,13 @@ async function measure(frame,pts){
     }
   }
   grid.previous=pts;grid.last=bin();grid.frames++;
-  const pixels=live?frame:normalize(frame);
+  // Once only the 10 Hz observer needs pixels, still count all 30 Hz
+  // bins and wake catchUp, but don't render the two unused pictures.
+  if(!live && grid.west && (grid.closed || grid.replay) && grid.last%3!==0){
+    grid.resume?.();grid.resume=null;
+    return false;
+  }
+  const pixels=live?frame:await normalize(frame,false,prepared);
   if(grid.west)return watch(pixels,pts,grid.last);
   const {result:row,pixels:image}=await solver('frame',{pts,pixels},[pixels.buffer]);
   if(!row)return false;
@@ -260,8 +294,8 @@ async function movie(file){
   if(duration>120){
     status('録画の地名を索引化中…');
     let last=-Infinity;
-    await decode(file,source,{index:true},(frame,pts)=>{
-      if(pts>last){engine.scan(pts,new Uint8Array(normalize(frame,true).buffer));last=pts;}
+    await decode(file,source,{index:true,prepare:prepareMovie(true)},async(frame,pts,prepared)=>{
+      if(pts>last){engine.scan(pts,new Uint8Array((await normalize(frame,true,prepared)).buffer));last=pts;}
     },(i,n)=>{if(i===n || i%20===0)status(`地名を検索中 ${i} / ${n}`);});
     const scan=query({op:'scan_result'});record({type:'index',...scan});
     clips=scan.passages;
@@ -272,12 +306,12 @@ async function movie(file){
     await start(a,anchor,clip.shrine_visit);
     status(`通過区間 ${j+1} / ${clips.length} を解析中`);
     grid.stop=b;grid.file=file;grid.source=source;
-    await decode(file,source,{start:a,stop:clips[j+1]?.window[0]},measure);
+    await decode(file,source,{start:a,stop:clips[j+1]?.window[0],prepare:prepareMovie()},measure);
     if(!grid.frames)throw Error('動画フレームを復号できませんでした');
     publish(await finish(),j===clips.length-1);
   }
 }
-async function run({rom,file,initial,gap:limit=64}){
+async function run({rom,file,initial,gap:limit=64,webgpu=false}){
   gap=limit;
   status('ROM と地図・敵の色を読み込み中…');
   await init();
@@ -298,7 +332,11 @@ async function run({rom,file,initial,gap:limit=64}){
   ctx=new OffscreenCanvas(512,192).getContext('2d',{willReadFrequently:true,alpha:false});
   ctx.imageSmoothingQuality='high';
   postMessage({initialized:true,seed});
-  if(file)await movie(file);
+  if(file){
+    if(webgpu)gpu=await gpuScaler().catch(()=>null);
+    postMessage({scaler:gpu?'WebGPU':webgpu?'Canvas（WebGPU 利用不可）':'Canvas'});
+    await movie(file);
+  }
 }
 let queue=Promise.resolve(),done=false;
 self.onmessage=({data})=>{

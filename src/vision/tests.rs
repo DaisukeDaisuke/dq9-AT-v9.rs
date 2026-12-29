@@ -21,6 +21,7 @@ fn signed_pin_and_two_equal_peaks() {
         *p = [130 + ((x ^ (x >> 13)) % 125) as u8; 3]
     }
     let m = Mini {
+        hall: Default::default(),
         image,
         scale: 4096,
         origin: [128, 112],
@@ -101,6 +102,36 @@ fn bounded_registration_matches_exhaustive_ncc() {
     }
     assert!(register_above(&map, &noise, None, 0.53).0 <= 0.53);
     assert!(register(&map, &noise).0 <= 0.53);
+}
+
+#[test]
+fn rom_template_rechecks_scroll_and_ties() {
+    let mut image = Image::new(240, 160, [0; 3]);
+    for (i, p) in image.data.iter_mut().enumerate() {
+        let (x, y) = (i % 240, i / 240);
+        *p = [
+            (x % 16 * 8 + y % 64) as u8,
+            (y * 3) as u8,
+            (x % 16 * 12) as u8,
+        ];
+    }
+    let m = Mini {
+        image,
+        hall: Default::default(),
+        scale: 4096,
+        origin: [0; 2],
+    };
+    for (x, y) in [(15, 8), (15, 8), (16, 8), (3, 0), (12, 4)] {
+        let mut top = Image::new(256, 192, [0; 3]);
+        let t = m.image.crop([x, y, 224, 152]);
+        for j in 0..152 {
+            let k = (j + 18) * 256 + 16;
+            top.data[k..k + 224].copy_from_slice(&t.data[j * 224..(j + 1) * 224]);
+        }
+        let best = m.hall_match(&top);
+        assert_eq!(best, register(&m.image, &t));
+        assert_eq!(best.1, x % 16);
+    }
 }
 
 #[test]
@@ -198,12 +229,7 @@ fn hall_timing() {
             let a = register_above(&top, &maps["D04M01"].image, None, 0.53);
             elapsed[0] += t.elapsed();
             let t = Instant::now();
-            let b = register_above(
-                &maps["D04M02"].image,
-                &top.crop([16, 18, 224, 152]),
-                None,
-                0.53,
-            );
+            let b = maps["D04M02"].hall_match(&top);
             elapsed[1] += t.elapsed();
             std::hint::black_box((a, b));
         }
