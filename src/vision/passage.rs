@@ -246,6 +246,7 @@ pub struct Survey {
     count: usize,
     clip: Clip,
     hall: Option<hall::Capture>,
+    resume: crate::pin::return_probe::Chain,
     matcher: Option<(Bank, Set<usize>)>,
     seed: Option<u32>,
 }
@@ -291,6 +292,7 @@ impl Survey {
             count: 0,
             clip: Clip::default(),
             hall: None,
+            resume: Default::default(),
             matcher: None,
             seed: read!(info["seed"], Option<u32>),
         })
@@ -378,6 +380,7 @@ impl Survey {
             "invalid passage time"
         );
         self.hall = None;
+        self.resume = Default::default();
         let visit = v["shrine_visit"].as_str().unwrap_or("unknown");
         ensure!(
             matches!(visit, "auto" | "first" | "unknown"),
@@ -596,6 +599,16 @@ impl Survey {
         });
         Ok(
             json!({"pts":pts,"f":f,"map":name,"title":title["title"],"cue":cue,"pin_screen":pin_screen,"spots":spots,"entry":c.entry,"ready":c.ready,"reason":c.error}),
+        )
+    }
+    // The solver keeps the parent candidates and receives ordered measurements.
+    pub fn hall_resume(&mut self, rom: &Rom, v: &Value) -> Result<Value> {
+        self.resume.update(
+            rom,
+            self.seed,
+            self.clip.start,
+            self.maps["D04M02"].scale,
+            v,
         )
     }
     // Only the ordered video reader owns this state, not the parallel matchers.

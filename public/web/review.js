@@ -84,6 +84,13 @@ const advice={
   no_repeated_hall_match:'広間で敵が続けて映る区間を選んでください。',
   capture_queue:'AT 照合に遅れが出ました。録画で再確認してください。',
   image_memory_budget:'出現時刻用の画像を保持できませんでした。',
+  missing_battle_support:'戦闘前の AT 候補が得られませんでした。',
+  missing_return_pin:'復帰後の主人公の位置を確認できませんでした。',
+  missing_return_movement:'復帰後の移動を確認できませんでした。',
+  branch_budget:'候補の分岐数が処理上限を超えました。',
+  route_feedback_budget:'経路の再照合が処理上限を超えました。',
+  mask_memory_budget:'照合に使うメモリの上限を超えました。',
+  interrupted_return:'復帰後の照合が途中で中断されました。',
 };
 function resultText(r,place=''){
   if(r.status==='SUPPORTED')return `候補 ${r.count.toLocaleString()} 件`+(r.count<=12?'：'+r.current.join('、'):'');
@@ -107,14 +114,23 @@ function drawSignals(h,start){
   const windows=Object.values(h.pulse?.evidence??{}).filter(p=>p.status==='candidate');
   if(windows.length)el('hallPulse').textContent='出現の目安：'+windows.map(p=>p.window.map(f=>time(start+f/30)).join('〜')).join('、');
 }
+function stepButton(cut,text){
+  const button=document.createElement('button');button.textContent=text;
+  if(cut.count===0)button.dataset.conflict='';
+  const index=el('choice').disabled?-1:selection.findIndex(s=>s.row.f===cut.f);
+  button.disabled=index<0;
+  button.onclick=()=>{el('scrub').value=index;reviewShot();el('stage').scrollIntoView({block:'center'});};
+  return button;
+}
 function drawHall(){
   const r=reports[+el('choice').value],branch=r.axis_retry??r,h=branch.hall;
   const mode=el('hallMode').value,t=mode==='control'?h:h[mode];
+  el('hallTitle').textContent=h.stop?.kind==='battle'||r.returns?.length?'広間での AT 候補（戦闘前）':'広間での AT 候補';
   const notes=[];
   if(r.axis_retry)notes.push('参考：東の位置の一部を保留');
   if(h.conditional_pause)notes.push('地図のない間は進行停止と仮定');
   if(mode==='online' && t.withheld)notes.push(`参考：一致しない観測を ${t.withheld} 時点で保留。厳密な結果は「敵を追う」で確認`);
-  if(h.stop?.kind==='battle')notes.push(`${time(r.start+h.stop.f/30)} 戦闘開始で現在 AT の照合を停止`);
+  if(h.stop?.kind==='battle')notes.push(`${time(r.start+h.stop.f/30)} 戦闘開始（この欄は戦闘前まで）`);
   if(mode==='label_probe')notes.push(`参考：${time(r.start+t.withheld_at/30)} の種族 #${t.observed} を保留`);
   if(mode==='pulse')notes.push('参考：映像から推定した出現時刻を使用');
   el('hallNote').textContent=notes.join(' ／ ');
@@ -133,14 +149,9 @@ function drawHall(){
     const observations=cut.labels?.map(a=>a.observed)??cut.species??[];
     const held=cut.held?.map(k=>({position:'位置',association:'対応',label:'種族'}[k])).join('・');
     if(!observations.length && cut.count && !held)continue;
-    const button=document.createElement('button');
     const before=cut.before_label==null?'':`${cut.before_label} → `;
-    button.textContent=`${time(r.start+cut.f/30)}　${observations.length?'#'+observations.join(' / '):'位置'}　${before}${cut.count} 件`;
-    if(held)button.textContent+=`（${held}保留）`;
-    if(!cut.count||held)button.dataset.conflict='';
-    const index=selection.findIndex(s=>s.row.f===cut.f);
-    button.disabled=index<0||el('choice').disabled;
-    button.onclick=()=>{el('scrub').value=index;reviewShot();el('stage').scrollIntoView({block:'center'});};
+    const button=stepButton(cut,`${time(r.start+cut.f/30)}　${observations.length?'#'+observations.join(' / '):'位置'}　${before}${cut.count} 件`);
+    if(held){button.textContent+=`（${held}保留）`;button.dataset.conflict='';}
     steps.append(button);
   }
   const compare=el('hallCompare');compare.textContent='';
@@ -150,6 +161,57 @@ function drawHall(){
   }
   if(steps.querySelector('button:enabled'))compare.textContent+=' 時刻を選ぶと、その場面を見返せます。';
   drawSignals(h,r.start);
+}
+const returnStatus={WAITING:'観測待ち',RUNNING:'照合中',SUPPORTED:'条件内で一致',CONTRADICTION:'条件内で一致する候補なし',UNRESOLVED:'判定保留'};
+function drawReturns(r){
+  const list=el('returnList'),passage=el('choice').value;
+  const expanded=list.dataset.passage===passage?Array.from(list.children,item=>item.querySelector('details')?.open):[];
+  list.replaceChildren();list.dataset.passage=passage;
+  el('returns').hidden=!r.returns?.length;
+  if(!r.returns?.length)return;
+  for(const [i,t] of r.returns.entries()){
+    const item=document.createElement('div');list.append(item);
+    function add(tag,text,style=''){
+      const node=document.createElement(tag);node.textContent=text;node.className=style;item.append(node);return node;
+    }
+    const heading=[`戦闘復帰 ${i+1} 回目`];
+    if(t.contact!=null)heading.push(`接触 ${time(t.contact)}`);
+    if(t.returned!=null)heading.push(`復帰 ${time(t.returned)}`);
+    if(t.gap!=null)heading.push(`総消費の上限 ${t.gap}`);
+    add('h3',heading.join('　'));
+    if(r.axis_retry)add('p','参考：東の位置の一部を保留','note');
+    if(t.source==='online')add('p','参考：初戦前の追跡が不成立のため逐次照合を使用。一致しない観測を保留した可能性があります。','note');
+    if(t.conditional_pause)add('p','地図が消えた間は進行停止と仮定','note');
+    const counts=[];
+    if(t.parents!=null)counts.push(`戦闘前${t.source==='tracked'?'（敵を追う）':''} ${t.parents.toLocaleString()} 件`);
+    if(t.entry!=null)counts.push(`復帰後の位置を初めて確認した時点 ${t.entry.toLocaleString()} 件`);
+    if(counts.length)add('p',counts.join(' ／ '),'dim');
+    const status=[returnStatus[t.status]??'判定保留'];
+    if(t.through!=null)status.push(`${time(t.through)} 時点`);
+    if(t.count!=null)status.push(`AT 候補 ${t.count.toLocaleString()} 件`);
+    add('strong',status.join('　'));
+    if(t.reason)add('p',advice[t.reason]??t.reason,'note');
+    if(t.lastSupported)add('p',`直前の成立結果（${time(t.lastSupported.through)} 時点）：${t.lastSupported.count.toLocaleString()} 件。現在の候補ではありません。`,'note');
+    const values=(t.lastSupported??t).current;
+    if(values?.length>12){
+      const details=add('details',''),summary=document.createElement('summary');
+      details.open=!!expanded[i];summary.textContent=t.lastSupported?'直前の AT 候補を見る':'AT 候補をすべて見る';details.append(summary,values.join('、'));
+    }else if(values?.length)add('p',`AT：${values.join('、')}`);
+    const remaining=[];
+    if(t.return_count!=null)remaining.push(`復帰時に遡って残る候補 ${t.return_count.toLocaleString()} 件`);
+    if(t.delta_count!=null)remaining.push(`残る総差 ${t.delta_count.toLocaleString()} 件`);
+    if(remaining.length)add('p',remaining.join(' ／ '));
+    if(!t.cuts?.length)continue;
+    const steps=add('div','','steps');
+    for(const cut of t.cuts){
+      const point=cut.through??(r.start+cut.f/30);
+      const labels=cut.labels?.map(a=>a.observed)??[];
+      const count=cut.count==null?'':`　${cut.count.toLocaleString()} 件`;
+      const trigger=cut.seen!=null?`#${cut.seen} 確認`:labels.length?'#'+labels.join(' / '):'位置';
+      steps.append(stepButton(cut,`${time(point)}　${trigger}${count}`));
+    }
+    if(steps.querySelector('button:enabled'))add('small','時刻を選ぶと、その場面を見返せます。');
+  }
 }
 function selectPassage(){
   const r=reports[+el('choice').value];if(!r)return;
@@ -196,12 +258,14 @@ function selectPassage(){
     }
     menu.hidden=menu.options.length===1;drawHall();
   }
+  drawReturns(r);
 }
 export function resetReview(){
   imageToken++;reports=[];shots=[];selection=[];
   el('choice').replaceChildren();el('choice').disabled=true;
+  el('returnList').replaceChildren();
   for(const id of ['reading','verdict','frameTime'])el(id).textContent='';
-  for(const id of ['livePreview','review','diagnostic','download','choice','hall'])el(id).hidden=true;
+  for(const id of ['livePreview','review','diagnostic','download','choice','hall','returns'])el(id).hidden=true;
   el('guide').hidden=false;
 }
 export function report(r){

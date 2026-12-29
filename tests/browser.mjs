@@ -53,6 +53,10 @@ try{
   }else{
     await click('cancel');assert.equal(await status(),'停止しました');
     const count=Number(process.env.VISITS);
+    if(process.env.RETURNS){
+      const gap=Number(process.env.GAP??64);
+      assert.equal(await js(`document.getElementById('gap').value='${gap}';Number(document.getElementById('gap').value)`),gap);
+    }
     if(count)await js(`{
       const Native=Worker;
       window.Worker=class extends Native {
@@ -87,6 +91,23 @@ try{
     await js(`document.getElementById('scrub').value=0;document.getElementById('scrub').dispatchEvent(new Event('input'))`);
     await sleep(250);
     assert(await js(`document.getElementById('reading').textContent.includes('#')`));
+  }
+  if(process.env.RETURNS){
+    const r=reports[0],t=r.returns?.[0];
+    assert(t,'expected a post-battle report');
+    console.error('return',t.status,t.reason,t.entry,t.count,t.return_count,t.delta_count,t.cuts);
+    assert.equal(t.gap,Number(process.env.GAP??64));
+    assert.equal(t.status,'SUPPORTED');
+    assert(t.parents>0 && t.entry>=t.return_count && t.return_count>0);
+    assert.equal(t.count,new Set(t.current).size);
+    assert.equal(t.delta_count,t.deltas.length);
+    assert(t.cuts.length>=2 && t.cuts.every((c,i)=>c.through>(t.cuts[i-1]?.through??t.returned)));
+    assert.equal(t.cuts.at(-1).count,t.count);
+    assert(await js(`!document.getElementById('returns').hidden && document.querySelector('#returnList strong').textContent.includes('${t.count.toLocaleString('ja-JP')} 件')`));
+    const button=`document.querySelector('#returnList button:enabled')`;
+    const point=await js(`${button}?.textContent.split('　')[0]`);
+    assert(point);await js(`${button}.click()`);await sleep(250);
+    assert(await js(`document.getElementById('frameTime').textContent.startsWith('${point}')`));
   }
   if(process.env.HALL){
     const h=(reports[0].axis_retry??reports[0]).hall;

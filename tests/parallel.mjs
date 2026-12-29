@@ -10,10 +10,24 @@ const engine=`
 const init=async()=>{};
 class Engine {
   query(text){
-    const {op}=JSON.parse(text);
+    const {op,pts,gap,frames,contact_f,next_f}=JSON.parse(text);
+    if(op==='hall_floor'){
+      const f=Math.round(pts*30);
+      const event=({63:{kind:'battle',contact:2},120:{kind:'return'},135:{kind:'sighting'},150:{kind:'sighting'},
+        303:{kind:'battle',contact:10},360:{kind:'return'},375:{kind:'sighting'}})[f];
+      return JSON.stringify(event?{lower:2,events:[event]}:null);
+    }
+    if(op==='hall_resume'){
+      if(!this.solved || gap!==256)throw Error('wrong solver ordering or gap');
+      const f=frames.at(-1).f;
+      const [contact,first,stop]=({135:[60,120],150:[60,138],297:[60,153,300],375:[300,360]})[f];
+      if(contact!==contact_f || first!==frames[0].f || stop!==next_f || frames.some((row,i)=>row.f!==first+3*i))throw Error('lost or replayed return sample');
+      return JSON.stringify({status:'SUPPORTED',f,through:f/30,count:1,current:[f]});
+    }
     const gate=['passage_solve','hall_solve'].indexOf(op);
     if(gate<0)return '{}';
     if(Atomics.wait(workerData,gate,0,10000)==='timed-out')throw Error('recognition blocked by '+op);
+    if(gate)this.solved=true;
     return JSON.stringify(gate?{status:'SUPPORTED'}:{continue_hall:true});
   }
   passage_frame(t){
@@ -23,7 +37,7 @@ class Engine {
       between:f===6?[[{bound:[1]}],[]]:[]});
   }
   watch_title(t){
-    const key=t>=65?'F06':t>=2&&t<4?null:'D04M02';
+    const key=t>=65?'F06':t===2||t===10?'battle':t>=2&&t<4||t>=10&&t<12?null:'D04M02';
     return JSON.stringify(key?{keys:[key],title:key}:null);
   }
   watch(text){return JSON.stringify({map:JSON.parse(text)?.title,spots:[{bound:[1]}]});}
@@ -67,12 +81,14 @@ try{
       }
       if(done)resolve(report);
     });
-    worker.postMessage({rom:{size:256*1024**2,mock:true}});
+    worker.postMessage({rom:{size:256*1024**2,mock:true},gap:256});
   });
   assert.equal(report.hall.status,'SUPPORTED');
   assert.deepEqual(archive,[4]);
-  assert.equal(report.observation.rooms.length,2);
-  assert(report.observation.rooms[1].last>64);
+  assert.equal(report.observation.rooms.length,3);
+  assert(report.observation.rooms[2].last>64);
+  assert.deepEqual(report.returns.map(r=>r.cuts.map(c=>c.f)),[[135,150,297],[375]]);
+  assert.deepEqual(report.returns.map(r=>r.current),[[297],[375]]);
   assert.equal(report.observation.exit.title,'F06');
   assert(frames.every((n,i)=>!i||frames[i-1]<n));
   console.log('OK: concurrent west/hall solve, ordered frames, resume, >60 s and exit');

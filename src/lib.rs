@@ -248,7 +248,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "scan_result" | "passage_start" | "passage_finish" | "passage_solve" | "hall_solve"
-            | "hall_floor" => {
+            | "hall_floor" | "hall_resume" => {
                 let survey = self.survey.as_mut().ok_or("initialize survey first")?;
                 match op {
                     "scan_result" => survey.report(),
@@ -256,6 +256,7 @@ impl Engine {
                     "passage_finish" => survey.finish(&v),
                     "hall_solve" => survey.hall_solve(&self.rom),
                     "hall_floor" => survey.hall_floor(&v),
+                    "hall_resume" => survey.hall_resume(&self.rom, &v),
                     _ => survey.solve(&self.rom, &v),
                 }
             }

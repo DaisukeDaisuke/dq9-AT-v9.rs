@@ -4,7 +4,7 @@ import {openMP4,decode} from './mp4.js';
 // This worker owns decoding, timestamps and publication, never a DAG solve.
 // Each child runs its own Rust/Wasm instance; terminating the run also tears
 // down its children. The ordered solver mailbox preserves the original graph.
-let engine,live,seed,ctx,grid,solver,visits=0,log=[],total=0,skipped=0;
+let engine,live,seed,gap,ctx,grid,solver,visits=0,log=[],total=0,skipped=0;
 const readers=[];
 const query=v=>JSON.parse(engine.query(JSON.stringify(v)));
 const status=message=>postMessage({message});
@@ -40,7 +40,10 @@ function normalize(frame,band=false){
 async function start(start,anchor,shrine_visit='auto'){
   await solver('query',{request:{op:'passage_start',start,anchor,shrine_visit}});
   query({op:'passage_start',start});
-  grid={start,last:-1,active:false,gaps:0,frames:0,discontinuities:[],outstanding:[],runs:[],pending:0};
+  grid={start,last:-1,active:false,gaps:0,frames:0,discontinuities:[],outstanding:[],runs:[],pending:0,returns:[]};
+  // Frames can arrive well before the west/first hall solver catches up.
+  // Only the AT mailbox waits. Recognition never waits for this promise.
+  grid.after=new Promise(resolve=>{grid.beginReturns=resolve;});
 }
 function display(row,pixels,archive=false){
   if(grid.active || row.map || row.f%30===0)record(row);
@@ -51,7 +54,7 @@ function display(row,pixels,archive=false){
 function beginWest(){
   const gaps=grid.gaps,discontinuities=grid.discontinuities.slice();
   grid.west=solver('west').then(({result:r})=>{
-    Object.assign(r,{source:live?'live':'movie',gaps,discontinuities,passage:visits+1});
+    Object.assign(r,{source:live?'live':'movie',gaps,discontinuities,passage:visits+1,returns:grid.returns});
     if(!r.continue_hall)grid.closed=true;
     publish(r,false,true);
     return r;
@@ -68,7 +71,7 @@ function closeTail(){
       (await solver('query',{request:{op:'hall_solve'}})).result;
     publish(r,false,true);
   });
-  grid.hall.catch(fail);
+  grid.hall.then(grid.beginReturns,fail);
 }
 // Bound the solver mailbox independently of the preview. For recorded input
 // the original file is seekable, so a backlog needs only a timestamp.
@@ -99,6 +102,55 @@ function feedTail(pixels,pts,f){
   });
   grid.lastTail.catch(fail);
 }
+// Score each prefix independently when a new species is confirmed. At
+// the next HUD include the remaining field interval before handing off.
+function scoreReturn(next_f,seen){
+  const segment=grid.segment, {index,contact,contact_f,returned}=segment;
+  const frames=segment.frames;segment.frames=[];
+  grid.after=grid.after.then(async()=>{
+    const r=await grid.west;
+    const previous=grid.returns[index],{cuts}=previous;
+    const lastSupported=previous.status==='SUPPORTED'?previous:previous.lastSupported;
+    const base={gap,contact,returned,cuts};
+    grid.returns[index]={...base,status:'RUNNING',lastSupported};
+    postMessage({interim:r});
+    const request={op:'hall_resume',gap,contact_f,frames,next_f};
+    const result=r.continue_hall && !grid.overflow ? (await solver('query',{request})).result :
+      {status:'UNRESOLVED',reason:seed==null?'missing_seed':grid.overflow?'capture_queue':'missing_battle_support'};
+    if(result.count!=null && cuts.at(-1)?.f!==result.f){
+      const {f,through,count,labels}=result;
+      cuts.push({f,through,count,labels,seen,return_count:result.return_count,delta_count:result.delta_count});
+    }
+    if(result.status!=='SUPPORTED' && lastSupported){
+      // Never relabel the last successful prefix as a present estimate.
+      base.lastSupported={through:lastSupported.through,current:lastSupported.current,count:lastSupported.count};
+    }
+    grid.returns[index]={...base,...result};
+    postMessage({interim:r});
+  });
+  grid.after.catch(fail);
+}
+function returnFrame(row,event){
+  if(event?.kind==='battle'){
+    const contact=event.contact,contact_f=Math.floor((contact-grid.start)*30+0.49998);
+    if(grid.segment)scoreReturn(contact_f);
+    grid.segment=null;
+    grid.battle={contact,contact_f};
+    return;
+  }
+  if(event?.kind==='return' && grid.battle){
+    const {contact,contact_f}=grid.battle,returned=row.pts;
+    grid.segment={index:grid.returns.length,contact,contact_f,returned,frames:[]};
+    grid.returns.push({contact,returned,gap,status:'WAITING',cuts:[]});
+    grid.battle=null;
+    grid.west.then(r=>postMessage({interim:r})).catch(fail);
+  }
+  const segment=grid.segment;
+  if(!segment || row.map==='battle')return;
+  const {f,map,pin,spots}=row,check=event?.kind==='sighting';
+  segment.frames.push({f,map,pin,spots,check});
+  if(check)scoreReturn(undefined,event.required?.at(-1));
+}
 async function flushOne(){
   const {job,pts,f,title}=grid.outstanding.shift();
   const {result,pixels}=await job;
@@ -106,6 +158,7 @@ async function flushOne(){
   // Only the ordered 10 Hz stream. Never replay the solver's archived frames.
   const update=query({op:'hall_floor',pts,map:row.map,spots:row.spots});
   if(update?.events)grid.floor=update;
+  returnFrame(row,update?.events?.at(-1));
   if(grid.floor)row.birthLower=grid.floor.lower;
   if(row.map==='D04M02'){
     if(!grid.room){grid.room={first:pts,last:pts,samples:0,detections:0};grid.runs.push(grid.room);}
@@ -162,6 +215,10 @@ async function finish(){
   await grid.lastTail;
   closeTail();
   await grid.hall;
+  await grid.after;
+  for(const item of grid.returns)if(item.status==='WAITING'){
+    item.status='UNRESOLVED';item.reason=seed==null?'missing_seed':'no_repeated_hall_match';
+  }
   const r=await grid.west;
   r.hallGaps=grid.gaps-r.gaps;
   r.observation={rooms:grid.runs,exit:grid.exit??null,floor:grid.floor};
@@ -220,7 +277,8 @@ async function movie(file){
     publish(await finish(),j===clips.length-1);
   }
 }
-async function run({rom,file,initial}){
+async function run({rom,file,initial,gap:limit=64}){
+  gap=limit;
   status('ROM と地図・敵の色を読み込み中…');
   await init();
   if(!rom || rom.size!==256*1024*1024)throw Error('JPN ROM（256 MiB）を選択してください');

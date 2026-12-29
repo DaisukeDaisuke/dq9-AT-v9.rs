@@ -2,8 +2,7 @@
 use super::*;
 use field::{Pose, Tick};
 use std::collections::VecDeque;
-#[cfg(test)]
-mod return_probe;
+pub(crate) mod return_probe;
 type Pin = [i64; 2];
 type Box3 = [[i64; 2]; 3];
 #[derive(Clone, Copy, Deserialize, Serialize)]

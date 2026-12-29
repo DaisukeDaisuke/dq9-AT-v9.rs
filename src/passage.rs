@@ -132,8 +132,14 @@ pub(crate) fn project<K>(g: &Graph, lanes: &Map<K, Rows>) -> Result<Value> {
     }
     let mut report = json!({});
     for (name, (mask, paths, widths)) in cuts {
-        report[name] =
-            json!({"values":mask.compact(),"count":mask.count(),"lanes":paths,"widths":widths});
+        // Return trials can be split by trajectory to bound Wasm memory.
+        // The caller must union their actual masks, never add lane counts.
+        let values = if name == "return" {
+            json!(mask.numbers())
+        } else {
+            mask.compact()
+        };
+        report[name] = json!({"values":values,"count":mask.count(),"lanes":paths,"widths":widths});
     }
     Ok(report)
 }

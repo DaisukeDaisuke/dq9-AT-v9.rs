@@ -393,6 +393,7 @@ impl Survey {
                 h.info["reason"] = e.into();
             }
         }
+        self.resume = crate::pin::return_probe::Chain::from_hall(&h.info);
         Ok(h.info)
     }
 }

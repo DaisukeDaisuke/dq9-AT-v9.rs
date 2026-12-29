@@ -1,6 +1,7 @@
 import {preview,report,resetReview,finishReview} from './review.js';
 const $=id=>document.getElementById(id);
 const progress=t=>{$('progress').textContent=t;};
+const controls=['rom','movie','initial','gap','camera','share','process'];
 let session;
 function halt(message){
   const s=session;session=null;
@@ -8,7 +9,7 @@ function halt(message){
   s?.reader?.cancel().catch(()=>{});
   s?.stream?.getTracks().forEach(t=>t.stop());
   if(s?.video){s.video.pause();s.video.srcObject=null;}
-  for(const id of ['rom','movie','initial','camera','share','process'])$(id).disabled=false;
+  for(const id of controls)$(id).disabled=false;
   $('cancel').disabled=true;
   finishReview();progress(message);
 }
@@ -96,7 +97,7 @@ async function begin(mode){
   if(!isSecureContext || (mode==='share' && !navigator.mediaDevices?.getDisplayMedia) || (mode==='camera' && !navigator.mediaDevices?.getUserMedia))return progress('Chrome または Edge で公開ページを開いてください。');
   const worker=new Worker(new URL('./auto.js',import.meta.url),{type:'module'});
   const s=session={worker,pending:0,last:-1};
-  for(const id of ['rom','movie','initial','camera','share','process'])$(id).disabled=true;
+  for(const id of controls)$(id).disabled=true;
   $('cancel').disabled=false;
   resetReview();
   progress(file?'準備中…':'映像へのアクセス許可を待っています…');
@@ -109,7 +110,7 @@ async function begin(mode){
       if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
       s.stream=stream;
     }
-    worker.postMessage({rom,file,initial:$('initial').value.trim()});
+    worker.postMessage({rom,file,initial:$('initial').value.trim(),gap:Number($('gap').value)});
   }catch(e){if(session===s)fail(e);}
 }
 $('process').onclick=()=>begin('movie');
