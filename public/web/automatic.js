@@ -1,7 +1,7 @@
 import {preview,report,resetReview,finishReview} from './review.js';
 const $=id=>document.getElementById(id);
 const progress=t=>{$('progress').textContent=t;};
-const controls=['rom','movie','scaling','initial','gap','camera','share','process'];
+const controls=['rom','movie','initial','gap','camera','share','process'];
 let session;
 function halt(message){
   const s=session;session=null;
@@ -111,7 +111,7 @@ async function begin(mode){
       if(session!==s){stream.getTracks().forEach(t=>t.stop());return;}
       s.stream=stream;
     }
-    worker.postMessage({rom,file,webgpu:$('scaling').value==='gpu',initial:$('initial').value.trim(),gap:Number($('gap').value)});
+    worker.postMessage({rom,file,initial:$('initial').value.trim(),gap:Number($('gap').value)});
   }catch(e){if(session===s)fail(e);}
 }
 $('process').onclick=()=>begin('movie');

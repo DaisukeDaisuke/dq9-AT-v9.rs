@@ -101,6 +101,8 @@ try{
     }`);
     await click('process');await until(s=>s==='解析完了'||(count && s==='停止しました'),count?3600000:600000);
     if(count)assert(await js('window.testFinished'));
+    assert.equal(await js(`document.getElementById('scaling')===null`),true);
+    assert.match(await js(`document.getElementById('scaler').textContent`),/^縮小：(WebGPU|Canvas)/);
   }
   const reports=await js(`(async()=>{const text=await(await fetch(document.getElementById('download').href)).text();return text.trim().split('\\n').map(JSON.parse).filter(x=>x.type==='passage')})()`);
   assert(reports.length);

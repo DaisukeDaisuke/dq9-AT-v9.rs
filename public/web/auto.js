@@ -51,6 +51,10 @@ async function normalize(frame,band=false,prepared){
     if(pixels)return pixels;
     gpu=null;postMessage({scaler:'Canvas（WebGPU から切替）'});
   }
+  if(!ctx){
+    ctx=new OffscreenCanvas(512,192).getContext('2d',{willReadFrequently:true,alpha:false});
+    ctx.imageSmoothingQuality='high';
+  }
   // Crop before YUV conversion, not merely before getImageData. Leave
   // a filter margin around the title and preserve the exact scale on
   // both axes. Non-square pixels, rotation and odd crops use the full draw.
@@ -311,7 +315,7 @@ async function movie(file){
     publish(await finish(),j===clips.length-1);
   }
 }
-async function run({rom,file,initial,gap:limit=64,webgpu=false}){
+async function run({rom,file,initial,gap:limit=64}){
   gap=limit;
   status('ROM と地図・敵の色を読み込み中…');
   await init();
@@ -329,12 +333,10 @@ async function run({rom,file,initial,gap:limit=64,webgpu=false}){
   const count=Math.max(1,Math.min(3,(navigator.hardwareConcurrency||4)-2));
   for(let i=0;i<count;i++)readers.push(child());
   await Promise.all(readers.map(read=>read('init',{rom:input,survey,matcher:true})));
-  ctx=new OffscreenCanvas(512,192).getContext('2d',{willReadFrequently:true,alpha:false});
-  ctx.imageSmoothingQuality='high';
   postMessage({initialized:true,seed});
   if(file){
-    if(webgpu)gpu=await gpuScaler().catch(()=>null);
-    postMessage({scaler:gpu?'WebGPU':webgpu?'Canvas（WebGPU 利用不可）':'Canvas'});
+    gpu=await gpuScaler().catch(()=>null);
+    postMessage({scaler:gpu?'WebGPU':'Canvas'});
     await movie(file);
   }
 }
