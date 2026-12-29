@@ -89,7 +89,7 @@ function resultText(r,place=''){
   if(r.status==='CONTRADICTION')return `${names[r.failed]??(place||'この区間')}で一致する候補なし`;
   return `判定保留　${advice[r.reason]??(place?'ほこらに入る前後の場面を確認してください。':'東から西へ移動する場面を確認してください。')}`;
 }
-const modes={tracked:'敵を追う · 毎秒10枚',dense:'敵を追う · 毎秒30枚',control:'各種族の初見のみ',label_probe:'参考 · 種族1件を保留',pulse:'参考 · 出現時刻で絞る'};
+const modes={online:'逐次照合 · 戦闘まで',tracked:'敵を追う · 毎秒10枚',dense:'敵を追う · 毎秒30枚',control:'各種族の初見のみ',label_probe:'参考 · 種族1件を保留',pulse:'参考 · 出現時刻で絞る'};
 function drawSignals(h,start){
   const area=el('signals');area.replaceChildren();
   const signals=Object.values(h.pulse?.evidence??{}).flatMap(p=>Object.values(p.signals));
@@ -111,13 +111,17 @@ function drawHall(){
   const mode=el('hallMode').value,t=mode==='control'?h:h[mode];
   const notes=[];
   if(r.axis_retry)notes.push('参考：東の位置の一部を保留');
+  if(h.conditional_pause)notes.push('地図のない間は進行停止と仮定');
+  if(mode==='online' && t.withheld)notes.push(`参考：一致しない観測を ${t.withheld} 時点で保留。厳密な結果は「敵を追う」で確認`);
+  if(h.stop?.kind==='battle')notes.push(`${time(r.start+h.stop.f/30)} 戦闘開始で AT 更新を停止`);
   if(mode==='label_probe')notes.push(`参考：${time(r.start+t.withheld_at/30)} の種族 #${t.observed} を保留`);
   if(mode==='pulse')notes.push('参考：映像から推定した出現時刻を使用');
   el('hallNote').textContent=notes.join(' ／ ');
   el('hallEntry').textContent=h.entry?`広間に入った時点：${h.entry.count} 件`+(h.entry.count<=8?'（'+h.entry.values.join('、')+'）':''):'';
   const cuts=t.cuts??[],end=cuts.at(-1);
   const point=(t.failed_at??end?.f)!=null?`${time(r.start+(t.failed_at??end.f)/30)}　`:'';
-  el('hallVerdict').textContent=point+resultText(t,'広間');
+  const floor=mode==='online' && t.min_at!=null && t.status==='SUPPORTED'?`モデル内 AT 下限 ${t.min_at.toLocaleString()}　` : '';
+  el('hallVerdict').textContent=point+floor+resultText(t,'広間');
   el('hallAt').hidden=!(t.current?.length>12);el('hallAt').open=false;
   el('hallAt').querySelector('p').textContent=t.current?.join('、')??'';
   trend('hallPlot',[{color:'#006b5d',label:'広間',cuts:cuts.map(c=>[c.f,c.count,c.labels?.length||c.species?.length])}]);
@@ -126,11 +130,13 @@ function drawHall(){
   const steps=el('hallSteps');steps.replaceChildren();
   for(const cut of cuts){
     const observations=cut.labels?.map(a=>a.observed)??cut.species??[];
-    if(!observations.length && cut.count)continue;
+    const held=cut.held?.map(k=>({position:'位置',association:'対応',label:'種族'}[k])).join('・');
+    if(!observations.length && cut.count && !held)continue;
     const button=document.createElement('button');
     const before=cut.before_label==null?'':`${cut.before_label} → `;
     button.textContent=`${time(r.start+cut.f/30)}　${observations.length?'#'+observations.join(' / '):'位置'}　${before}${cut.count} 件`;
-    if(!cut.count)button.dataset.conflict='';
+    if(held)button.textContent+=`（${held}保留）`;
+    if(!cut.count||held)button.dataset.conflict='';
     const index=selection.findIndex(s=>s.row.f===cut.f);
     button.disabled=index<0||el('choice').disabled;
     button.onclick=()=>{el('scrub').value=index;reviewShot();el('stage').scrollIntoView({block:'center'});};
@@ -169,7 +175,7 @@ function selectPassage(){
   const rooms=r.observation?.rooms??[];
   if(rooms.length){
     line(`広間の観測：${time(rooms[0].first)} 〜 ${time(rooms.at(-1).last)}　連続区間 ${rooms.length} 件`);
-    if(rooms.length>1 && branch.hall)line('広間の AT は最初の連続区間で照合。中断後はピンと敵を観測。');
+    if(branch.hall?.stop?.kind==='battle')line('戦闘後はピンと敵の観測のみ継続。');
   }
   if(r.observation?.exit)line(`退出：${time(r.observation.exit.pts)}　${r.observation.exit.title}`);
   selection=shots.filter(s=>s.passage===r.passage).sort((a,b)=>a.row.pts-b.row.pts);
@@ -181,7 +187,7 @@ function selectPassage(){
   if(h){
     const menu=el('hallMode');menu.replaceChildren();
     for(const [key,title] of Object.entries(modes)){
-      if(key==='control'||(h[key] && h[key].status!=='NO_EVIDENCE'))menu.add(new Option(title,key));
+      if(key==='control'?h.status: (h[key] && h[key].status!=='NO_EVIDENCE'))menu.add(new Option(title,key));
     }
     menu.hidden=menu.options.length===1;drawHall();
   }

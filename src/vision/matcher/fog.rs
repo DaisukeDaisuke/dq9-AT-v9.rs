@@ -61,7 +61,7 @@ impl Body {
         }
         // A torch halo can have the size and colour of a body. Require
         // fine detail inside the warm region, not just on its perimeter.
-        if area == 0. || high.is_some() && 3. * sharp < area {
+        if area == 0. || high.is_some() && 4. * sharp < area {
             return None;
         }
         let mean = sum.map(|v| v / area);
@@ -85,10 +85,10 @@ impl Body {
     }
     pub(super) fn plausible(&self, im: &Image, rect: Rect, high: &[u8]) -> bool {
         Self::observed(im, rect, high)
-            .and_then(|p| self.attenuation(&p))
+            .and_then(|p| self.attenuation(&p, 1.))
             .is_some()
     }
-    fn attenuation(&self, p: &Self) -> Option<f32> {
+    fn attenuation(&self, p: &Self, visible: f32) -> Option<f32> {
         // A locally constant veil scales the colour differences and adds
         // an offset. The offset cancels in the within-body deviations.
         let gain = (p.mean[0] + p.mean[1]) / (self.mean[0] + self.mean[1]);
@@ -100,27 +100,65 @@ impl Body {
             || p.spread[1] < 0.5 * self.spread[1]
             || p.spread[0] > p.spread[1] + 5.
             || p.spread[0] > self.spread[0] + 10.
-            || p.area < 0.55 * self.area
+            || p.area < 0.55 * self.area * visible
         {
             return None;
         }
         Some(gain)
     }
-    fn score(&self, p: &Self) -> f32 {
-        let Some(gain) = self.attenuation(p) else {
+    fn score(&self, p: &Self, clip: [i8; 2]) -> f32 {
+        // At an edge the measured bounding box describes only the visible
+        // part. Estimate scale from the other axis, then crop the ROM mask
+        // on the missing side. Do not stretch a half body into a full pose.
+        let ratios: [f32; 2] = from_fn(|i| p.bounds[i] / self.bounds[i]);
+        let mut visible = [16; 2];
+        for i in 0..2 {
+            if clip[i] != 0 {
+                let scale = if clip[1 - i] == 0 {
+                    ratios[1 - i].clamp(0.85, 1.15)
+                } else {
+                    1.
+                };
+                visible[i] = (16. * ratios[i] / scale).round().clamp(6., 16.) as usize;
+            }
+        }
+        let fraction = (visible[0] * visible[1]) as f32 / 256.;
+        let Some(gain) = self.attenuation(p, fraction) else {
             return 0.;
         };
         let dr = p.mean[0] - gain * self.mean[0];
         let db = p.mean[1] - gain * self.mean[1];
         let ds = p.spread[1] - gain * self.spread[1];
         let dt = p.spread[0] - gain * self.spread[0];
-        let size = (p.area / self.area).ln();
-        let [w, h] = from_fn(|i| (p.bounds[i] / self.bounds[i]).ln());
+        let size = (p.area / (self.area * fraction)).ln();
+        let [w, h] = from_fn(|i| (ratios[i] * 16. / visible[i] as f32).ln());
         let penalty = 0.22 * size * size
             + 0.35 * (w * w + h * h)
             + (dr * dr + db * db) / 3000.
             + (ds * ds + dt * dt) / 1200.;
-        dot(&self.mask, &p.mask) - penalty
+        let full = dot(&self.mask, &p.mask);
+        if fraction == 1. {
+            return full - penalty;
+        }
+        if fraction < 0.40 {
+            return 0.;
+        }
+        let [xs, ys]: [[usize; 16]; 2] = from_fn(|i| {
+            from_fn(|j| {
+                let offset = if clip[i] < 0 { 16 - visible[i] } else { 0 };
+                offset + ((2 * j + 1) * visible[i]) / 32
+            })
+        });
+        let mut sum = 0.;
+        let mut norm = 0.;
+        for (j, y) in ys.iter().enumerate() {
+            for (i, x) in xs.iter().enumerate() {
+                let v = self.mask[y * 16 + x];
+                sum += v * p.mask[j * 16 + i];
+                norm += v * v;
+            }
+        }
+        sum / norm.sqrt().max(0.01) - penalty - 0.04 * (1. - fraction)
     }
 }
 
@@ -137,7 +175,7 @@ pub(super) fn compare(
             || w.max(h) > 98
             || c.area < 120
             || c.area * 4 < w * h
-            || 2 * x + w > 418 && 2 * y + h < 76
+            || 2 * x + w > 418 && 2 * y + h < 76 && x > 212 && y + h < 37
         {
             continue;
         }
@@ -148,12 +186,21 @@ pub(super) fn compare(
         if p.area < 65. || p.area > 800. {
             continue;
         }
+        let clip = [(x, w, im.w), (y, h, im.h)].map(|(a, n, limit)| {
+            if a == 0 {
+                -1
+            } else if a + n == limit {
+                1
+            } else {
+                0
+            }
+        });
         let mut best = 0;
         let mut score = 0.;
         let mut rival = 0.;
         for (i, t) in views.iter().enumerate() {
             let Some(ref body) = t.body else { continue };
-            let s = body.score(&p);
+            let s = body.score(&p, clip).max(body.score(&p, [0; 2]));
             if s > score {
                 if t.species != views[best].species {
                     rival = score;

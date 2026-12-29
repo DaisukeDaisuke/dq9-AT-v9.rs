@@ -15,6 +15,7 @@ pub struct Entrance {
     g: Graph,
     tape: Tape,
     root: Id,
+    stream: hall::Stream,
 }
 fn loads(visit: &str, walk: bool) -> Result<Value> {
     let first = match visit {
@@ -77,8 +78,13 @@ impl West {
         info["loads"] = loads(visit, walk)?;
         let widths = read!(info["loads"]["load_draws"], Vec<usize>);
         let root = handoff(&mut g, &tape, exits, &widths, "F06")?;
-        info["entry"] = json!({"count":g[root].bits.count(),"values":g[root].bits.compact()});
-        Ok(Entrance { g, tape, root })
+        info["entry"] = json!({"count":g[root].bits.count(),"values":g[root].bits.compact(),"min_at":g[root].bits.numbers()[0]});
+        Ok(Entrance {
+            g,
+            tape,
+            root,
+            stream: Default::default(),
+        })
     }
 }
 pub(crate) struct Room {
@@ -88,8 +94,24 @@ pub(crate) struct Room {
     pub clip: hall::Clip,
 }
 impl Entrance {
+    pub fn update(&mut self, rom: &Rom, block: hall::Block<'_>) -> Result<Value> {
+        if !self.stream.stopped() {
+            let z = rom.zone(7402)?;
+            let m = Model::new(&self.tape, &z, &rom.rules, Some(&rom.motion), false, BUDGET);
+            if let Err(e) = self.stream.advance(rom, &m, &mut self.g, self.root, block) {
+                self.stream.fail(e);
+            }
+        }
+        Ok(self.stream.report(&self.g))
+    }
     pub fn solve(self, rom: &Rom, room: Room, info: &mut Value) -> Result<()> {
-        let Self { mut g, tape, root } = self;
+        let Self {
+            mut g, tape, root, ..
+        } = self;
+        // Keep the exact same entrance for the offline comparisons, never
+        // intersect their masks with the online observations.
+        g.0.truncate(root + 1);
+        g.1.release();
         let Room {
             cues,
             scale,

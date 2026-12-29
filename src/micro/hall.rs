@@ -2,6 +2,8 @@
 //! even when a fragment never receives a consistent species label.
 use super::*;
 use crate::live::relative_box;
+mod stream;
+pub(crate) use stream::{Block, Stream};
 #[derive(Clone, Deserialize)]
 pub(crate) struct Hit {
     pub foot: [f64; 2],

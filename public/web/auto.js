@@ -87,6 +87,14 @@ function feedTail(pixels,pts,f){
       display({pts:prior.pts,f:row.f-2+i,map:'D04M02',spots,stage:'hall'},prior.pixels,true);
     }
     grid.between=[];
+    if(row.progress){
+      // The west response precedes every tail response in this mailbox.
+      // Send snapshots without rebuilding the complete video log on each cut.
+      grid.west.then(r=>{
+        (r.axis_retry??r).hall=row.progress;
+        postMessage({interim:r});
+      }).catch(fail);
+    }
     if(row.ready)closeTail();
   });
   grid.lastTail.catch(fail);

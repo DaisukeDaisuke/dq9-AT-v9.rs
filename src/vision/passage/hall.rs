@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     field::Sight,
     live::relative_box,
-    micro::hall::{Clip as HallClip, Hit as Sample, Samples},
+    micro::hall::{Block, Clip as HallClip, Hit as Sample, Samples},
     passage::{Entrance, Room, West},
 };
 const ROUTE: [&str; 3] = ["D04", "D04M01", "D04M02"];
@@ -17,6 +17,8 @@ pub(super) struct Capture {
     info: Value,
     limit: Option<i64>,
     ready: bool,
+    paused: Option<i64>,
+    committed: usize,
     tracker: Tracker,
     accepted: Set<usize>,
     events: Map<i64, Vec<Sight>>,
@@ -46,7 +48,32 @@ impl Capture {
     }
     fn transition(&mut self, f: i64, name: Option<&'static str>) -> Result<()> {
         if self.route.len() == 3 {
-            self.ready = name != Some("D04M02");
+            match name {
+                Some("D04M02") => {
+                    if let Some(start) = self.paused.take() {
+                        // The two switches can hide the map for an entire
+                        // cutscene. No new entry and no synthetic field ticks.
+                        if self.info["pauses"].is_null() {
+                            self.info["pauses"] = json!([]);
+                        }
+                        self.info["pauses"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!([start, f]));
+                        self.info["conditional_pause"] = true.into();
+                        self.images = None;
+                        self.tracker = Tracker::default();
+                    }
+                }
+                None | Some("dark") => {
+                    self.paused.get_or_insert(f);
+                }
+                Some(dest) => {
+                    self.ready = true;
+                    self.info["stop"] =
+                        json!({"kind":if dest=="battle"{"battle"}else{"exit"},"f":f,"map":dest});
+                }
+            }
             return Ok(());
         }
         let prev = self.route.last().map_or("F06", |x| x.0);
@@ -59,6 +86,31 @@ impl Capture {
             self.info["route"] = json!(self.route);
         }
         Ok(())
+    }
+    // A 12-frame delay allows both links of a three-hit fragment to
+    // arrive before committing its first position. Never replay old cuts.
+    fn advance(&mut self, rom: &Rom, start: f64, scale: i64, flush: bool) -> Result<bool> {
+        let Some(entry) = self.entrance.as_mut() else {
+            return Ok(false);
+        };
+        let Some(&last) = self.samples.keys().last() else {
+            return Ok(false);
+        };
+        let end = self
+            .cues
+            .partition_point(|c| c.f <= last - if flush { 0 } else { 12 });
+        if end <= self.committed || !flush && end - self.committed < 30 {
+            return Ok(false);
+        }
+        let block = Block {
+            start,
+            scale,
+            cues: self.cues[self.committed..end].to_vec(),
+            samples: &self.samples,
+        };
+        self.info["online"] = entry.update(rom, block)?;
+        self.committed = end;
+        Ok(true)
     }
     fn observe(
         &mut self,
@@ -110,6 +162,23 @@ impl Capture {
         self.dense.insert(f, measurements);
         spots(&hits)
     }
+}
+// The encounter HUD slides up over the map before the swirl. Test the
+// paired blue HP / orange MP bars on the dark panel, not a blank title.
+fn battle(top: &Image) -> bool {
+    (160..=171).any(|y| {
+        let mut hp = 0;
+        let mut mp = 0;
+        let mut dark = 0;
+        for x in 6..57 {
+            let [b, g, r] = top.at(x, y);
+            hp += usize::from(b.saturating_sub(r) > 60 && b > g);
+            let [b, g, r] = top.at(x, y + 13);
+            mp += usize::from(r.saturating_sub(b) > 65 && r > g);
+            dark += usize::from(top.at(x, y - 11).into_iter().all(|v| v < 105));
+        }
+        hp >= 4 && mp >= 4 && dark >= 30
+    })
 }
 fn spots(hits: &[Hit]) -> Vec<Value> {
     hits.iter()
@@ -180,6 +249,8 @@ impl Survey {
         let mut cue = None;
         let mut spots = vec![];
         let mut between = vec![];
+        let mut progress = None;
+        let scale = self.maps["D04M02"].scale;
         let step = || -> Result<()> {
             if ((pts - self.clip.start) * 30. - f as f64).abs() > 0.51 {
                 return Err("capture_cadence".into());
@@ -187,7 +258,15 @@ impl Survey {
             let mut marker = None;
             let mut origin = None;
             if sample {
-                (name, marker, origin) = if capture.route.is_empty()
+                (name, marker, origin) = if capture.route.len() == 3 && battle(&top) {
+                    (Some("battle"), None, None)
+                } else if capture.route.len() == 3
+                    && title["keys"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|k| k == "D04M03"))
+                {
+                    (Some("D04M03"), None, None)
+                } else if capture.route.is_empty()
                     && title["keys"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|k| k == "F06"))
@@ -197,6 +276,13 @@ impl Survey {
                 } else {
                     locate(&self.maps, &title, &top)
                 };
+                if capture.route.len() == 3 && name != Some("D04M02") {
+                    capture.pending.clear();
+                    capture.cues.truncate(capture.dense.len());
+                    if capture.advance(rom, self.clip.start, scale, true)? {
+                        progress = Some(capture.info.clone());
+                    }
+                }
                 capture.transition(f, name)?;
             }
             if capture.route.is_empty() {
@@ -208,7 +294,7 @@ impl Survey {
                         Some([0, 1].map(|i| pin[i] + self.maps["F06"].origin[i] - scroll[i]));
                 }
             }
-            if capture.route.len() < 3 || capture.ready {
+            if capture.route.len() < 3 || capture.ready || capture.paused.is_some() {
                 return Ok(());
             }
             let first = capture.route[2].1;
@@ -240,7 +326,7 @@ impl Survey {
                 let matcher = self.matcher.as_ref().unwrap();
                 for image in std::mem::take(&mut capture.pending) {
                     between.push(capture.observe(
-                        first + capture.dense.len() as i64,
+                        f - 2 + between.len() as i64,
                         image,
                         matcher,
                         false,
@@ -248,6 +334,9 @@ impl Survey {
                 }
                 spots = capture.observe(f, bottom, matcher, true);
                 capture.ready = capture.limit == Some(f - first);
+                if capture.advance(rom, self.clip.start, scale, capture.ready)? {
+                    progress = Some(capture.info.clone());
+                }
             } else {
                 capture.pending.push(bottom);
             }
@@ -260,12 +349,13 @@ impl Survey {
             return Ok(Value::Null);
         }
         Ok(
-            json!({"pts":pts,"f":f,"map":name,"title":title["title"],"cue":cue,"pin_screen":pin_screen,"spots":spots,"between":between,"ready":capture.ready,"reason":capture.info["reason"],"stage":"hall"}),
+            json!({"pts":pts,"f":f,"map":name,"title":title["title"],"cue":cue,"pin_screen":pin_screen,"spots":spots,"between":between,"ready":capture.ready,"reason":capture.info["reason"],"stage":"hall","progress":progress}),
         )
     }
     pub(crate) fn hall_solve(&mut self, rom: &Rom) -> Result<Value> {
         let mut h = self.hall.take().ok_or("missing west continuation")?;
         if h.info["reason"].is_null() {
+            h.advance(rom, self.clip.start, self.maps["D04M02"].scale, true)?;
             let solve = || -> Result<()> {
                 let entry = h.entrance.ok_or("missing_hall_transfer")?;
                 let end = *h.samples.keys().last().ok_or("missing_hall_transfer")?;
@@ -275,7 +365,7 @@ impl Survey {
                 );
                 h.cues.truncate(h.dense.len());
                 if h.images.is_none() {
-                    h.info["pulse"] = json!({"conditional":true,"status":"UNRESOLVED","reason":"image_memory_budget"});
+                    h.info["pulse"] = json!({"conditional":true,"status":"UNRESOLVED","reason":if h.info["conditional_pause"]==true{"interrupted_images"}else{"image_memory_budget"}});
                 }
                 let checkpoints = h.events.keys().copied().collect();
                 let clip =
@@ -303,7 +393,7 @@ impl Survey {
 mod tests {
     use super::*;
     #[test]
-    fn ordered_rooms_and_first_break() {
+    fn ordered_rooms_pause_and_battle() {
         let start = || Capture {
             exit: vec![Cue {
                 f: 0,
@@ -332,6 +422,12 @@ mod tests {
         h.transition(3609, Some("D04M02")).unwrap();
         assert!(!h.ready);
         h.transition(3612, Some("dark")).unwrap();
+        assert!(!h.ready);
+        h.transition(3900, Some("D04M02")).unwrap();
+        assert_eq!(h.info["pauses"], json!([[3612, 3900]]));
+        assert!(!h.ready);
+        h.transition(3999, Some("battle")).unwrap();
         assert!(h.ready);
+        assert_eq!(h.info["stop"]["kind"], "battle");
     }
 }

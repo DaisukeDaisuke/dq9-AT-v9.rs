@@ -119,6 +119,7 @@ fn blocks(cues: &[Cue]) -> Vec<(usize, usize, bool, bool)> {
 }
 #[derive(Clone)]
 pub(crate) struct Path {
+    pub parent: usize,
     start: i64,
     bias: i64,
     score: f64,
@@ -205,6 +206,17 @@ impl Search<'_> {
         beam: usize,
         preview: usize,
     ) -> Result<(Vec<Path>, Value)> {
+        self.resume(p, biases, width, beam, preview, vec![])
+    }
+    fn resume(
+        &self,
+        p: Player,
+        biases: &[i64],
+        width: usize,
+        beam: usize,
+        preview: usize,
+        mut frontier: Vec<Path>,
+    ) -> Result<(Vec<Path>, Value)> {
         let cues = &self.cues;
         ensure!(
             width > 0
@@ -235,13 +247,13 @@ impl Search<'_> {
             preview == 0 || self.exit.is_none() && ray == cues.len(),
             "pad preview requires a pad-only clip without exit search"
         );
-        let mut frontier = vec![];
+        let continuing = !frontier.is_empty();
         let mut done = vec![];
         let mut completed_bytes = 0;
         let (mut expanded, mut pruned) = (0, 0);
         for (first, end, touch, defer) in blocks(cues) {
             let mut candidates = vec![];
-            for i in first..end.min(ray + 6).min(12) {
+            for i in first..end.min(ray + 6).min(if continuing { 0 } else { 12 }) {
                 let idle = (0..i)
                     .map(|j| {
                         loss(
@@ -254,6 +266,7 @@ impl Search<'_> {
                     })
                     .sum();
                 frontier.push(Path {
+                    parent: 0,
                     start: cues[i].f,
                     bias: 0,
                     score: idle,
@@ -282,7 +295,7 @@ impl Search<'_> {
                         .copied()
                         .map(Some)
                         .chain([None])
-                        .filter(|k| !parent.commands.is_empty() || k.is_some())
+                        .filter(|k| continuing || !parent.commands.is_empty() || k.is_some())
                         .map(|k| (parent.bias, k))
                         .collect()
                 };
@@ -562,6 +575,7 @@ pub fn west_tail(
     let exit = read!(atlas::data()["walk_edges"]["F06>D04"]["exit_box_q12"], Box3);
     let mut p = *path.poses.last().unwrap();
     let mut tail = Path {
+        parent: 0,
         start: cut.f + 1,
         bias,
         score: 0.,
@@ -602,7 +616,64 @@ pub fn west_tail(
     }
     Err("west_tail_incomplete".into())
 }
-pub fn hall(rom: &Rom, z: &Zone, cues: Vec<Cue>, scale: i64) -> Result<Vec<Vec<Tick>>> {
+// A block starts with the exact latched command, velocity and Q12 pose
+// of its parent. Only the first block can propose a delayed start.
+pub(crate) fn hall_block(
+    rom: &Rom,
+    z: &Zone,
+    cues: Vec<Cue>,
+    scale: i64,
+    parents: &Map<usize, Path>,
+) -> Result<Vec<(Path, Vec<Tick>)>> {
+    let first = cues.first().ok_or("missing_hall_pins")?.f;
+    let frontier = parents
+        .iter()
+        .map(|(&parent, p)| Path {
+            parent,
+            start: first,
+            bias: p.bias,
+            score: p.score,
+            poses: vec![*p.poses.last().unwrap()],
+            commands: vec![],
+            contact: None,
+        })
+        .collect();
+    let search = Search {
+        cues,
+        motion: &rom.motion,
+        scale,
+        exit: None,
+        cadence: Map::new(),
+    };
+    let (paths, _) = search.resume(
+        entry(rom, "D04M02", Some("walk"))?,
+        &[0],
+        8,
+        48,
+        6,
+        frontier,
+    )?;
+    ensure!(!paths.is_empty(), "no_hall_trajectory");
+    Ok(paths
+        .into_iter()
+        .map(|p| {
+            let mut seq = search.ticks(&p, z, 1);
+            if !parents.is_empty() {
+                let prev = seq[0].before.as_mut().unwrap();
+                prev.home = z.node_at(prev.xyz);
+            }
+            (p, seq)
+        })
+        .collect())
+}
+pub fn hall(rom: &Rom, z: &Zone, mut cues: Vec<Cue>, scale: i64) -> Result<Vec<Vec<Tick>>> {
+    // Map-hidden intervals contain no field ticks under the pause hypothesis.
+    // Keep original absolute labels for all actor births and observations.
+    let frames: Vec<_> = cues
+        .iter_mut()
+        .enumerate()
+        .map(|(i, c)| std::mem::replace(&mut c.f, i as i64))
+        .collect();
     ensure!(
         cues.iter().filter(|c| c.pin.is_some()).count() >= 3,
         "missing_hall_pins"
@@ -616,7 +687,16 @@ pub fn hall(rom: &Rom, z: &Zone, cues: Vec<Cue>, scale: i64) -> Result<Vec<Vec<T
     };
     let (paths, _) = search.infer(entry(rom, "D04M02", Some("walk"))?, &[0], 8, 48, 6)?;
     ensure!(!paths.is_empty(), "no_hall_trajectory");
-    Ok(paths.iter().map(|p| search.ticks(p, z, 1)).collect())
+    Ok(paths
+        .iter()
+        .map(|p| {
+            let mut ticks = search.ticks(p, z, 1);
+            for t in &mut ticks {
+                t.pts = OrderedFloat(frames[t.pts.0 as usize] as f64);
+            }
+            ticks
+        })
+        .collect())
 }
 pub fn infer(rom: &Rom, v: &Value) -> Result<Value> {
     let name = text(&v["map"])?;
