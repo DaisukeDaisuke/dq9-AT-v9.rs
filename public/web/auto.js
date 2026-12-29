@@ -103,6 +103,10 @@ async function flushOne(){
   const {job,pts,f,title}=grid.outstanding.shift();
   const {result,pixels}=await job;
   const row={...result,title,pts,f,stage:'shrine'};
+  // Only the ordered 10 Hz stream. Never replay the solver's archived frames.
+  const update=query({op:'hall_floor',pts,map:row.map,spots:row.spots});
+  if(update?.events)grid.floor=update;
+  if(grid.floor)row.birthLower=grid.floor.lower;
   if(row.map==='D04M02'){
     if(!grid.room){grid.room={first:pts,last:pts,samples:0,detections:0};grid.runs.push(grid.room);}
     grid.room.last=pts;grid.room.samples++;grid.room.detections+=row.spots.length;
@@ -160,7 +164,7 @@ async function finish(){
   await grid.hall;
   const r=await grid.west;
   r.hallGaps=grid.gaps-r.gaps;
-  r.observation={rooms:grid.runs,exit:grid.exit??null};
+  r.observation={rooms:grid.runs,exit:grid.exit??null,floor:grid.floor};
   visits++;
   return r;
 }

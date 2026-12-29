@@ -29,7 +29,8 @@ function show(row,image){
     ctx.fillStyle='#081520e8';ctx.fillRect(l,t,width,26);ctx.fillStyle='#ffd486';ctx.fillText(label,l+6,t+20);
   }
   el('frameTime').textContent=`${time(row.pts)}　${names[row.map]??row.title??''}`;
-  el('reading').textContent=row.spots.length?`敵 ${row.spots.length} 体の候補　${row.spots.map(species).join(' ・ ')}`:'';
+  const enemies=row.spots.length?`敵 ${row.spots.length} 体の候補　${row.spots.map(species).join(' ・ ')}`:'';
+  el('reading').textContent=row.birthLower==null?enemies:`広間進入後の AT 増加（条件付き下限）+${row.birthLower}　${enemies}`;
 }
 export function preview(row,pixels,passage,archive){
   paint.putImageData(new ImageData(pixels,512,192),0,0);
@@ -113,7 +114,7 @@ function drawHall(){
   if(r.axis_retry)notes.push('参考：東の位置の一部を保留');
   if(h.conditional_pause)notes.push('地図のない間は進行停止と仮定');
   if(mode==='online' && t.withheld)notes.push(`参考：一致しない観測を ${t.withheld} 時点で保留。厳密な結果は「敵を追う」で確認`);
-  if(h.stop?.kind==='battle')notes.push(`${time(r.start+h.stop.f/30)} 戦闘開始で AT 更新を停止`);
+  if(h.stop?.kind==='battle')notes.push(`${time(r.start+h.stop.f/30)} 戦闘開始で現在 AT の照合を停止`);
   if(mode==='label_probe')notes.push(`参考：${time(r.start+t.withheld_at/30)} の種族 #${t.observed} を保留`);
   if(mode==='pulse')notes.push('参考：映像から推定した出現時刻を使用');
   el('hallNote').textContent=notes.join(' ／ ');
@@ -175,7 +176,11 @@ function selectPassage(){
   const rooms=r.observation?.rooms??[];
   if(rooms.length){
     line(`広間の観測：${time(rooms[0].first)} 〜 ${time(rooms.at(-1).last)}　連続区間 ${rooms.length} 件`);
-    if(branch.hall?.stop?.kind==='battle')line('戦闘後はピンと敵の観測のみ継続。');
+    const floor=r.observation.floor;
+    if(floor){
+      line(`広間進入後の AT 増加：少なくとも +${floor.lower}（通常敵の認識と戦闘復帰時の初期化が正しい場合。戦闘中の消費は不明）`);
+      for(const e of floor.events)if(e.kind==='battle')line(`${time(e.contact)} 戦闘前まで +${e.gain}（累計 +${e.lower}）`);
+    }
   }
   if(r.observation?.exit)line(`退出：${time(r.observation.exit.pts)}　${r.observation.exit.title}`);
   selection=shots.filter(s=>s.passage===r.passage).sort((a,b)=>a.row.pts-b.row.pts);

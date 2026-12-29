@@ -1,6 +1,7 @@
 //! Title prefilter, route confirmation and 30 Hz observations for auto_passage.
 //! Keep only a bounded pre-roll and measurements; no complete movie in Wasm.
 use super::*;
+mod births;
 mod hall;
 use crate::pin::Cue;
 use cues::{Reader, touch};
@@ -17,6 +18,7 @@ fn recording(video: &str, given: Option<u32>) -> Result<(Option<&'static str>, O
         ("D-uw5B9n3_8", Some("D-uw"), None),
         // Not in the calibration set: keep all four colour histograms.
         ("6oVqqZwrR-s", None, Some(0x3276c)),
+        ("9v5T9xkQM48", None, Some(0x32741)),
     ] {
         if stem.ends_with(&format!("[{id}]")) {
             ensure!(
@@ -214,6 +216,7 @@ impl NameCache {
 #[derive(Default)]
 struct Clip {
     names: NameCache,
+    floor: births::HallFloor,
     start: f64,
     anchor: Option<f64>,
     n: i64,
@@ -595,6 +598,10 @@ impl Survey {
             json!({"pts":pts,"f":f,"map":name,"title":title["title"],"cue":cue,"pin_screen":pin_screen,"spots":spots,"entry":c.entry,"ready":c.ready,"reason":c.error}),
         )
     }
+    // Only the ordered video reader owns this state, not the parallel matchers.
+    pub fn hall_floor(&mut self, v: &Value) -> Result<Value> {
+        self.clip.floor.update(read!(v["pts"], f64), v)
+    }
     pub fn finish(&self, v: &Value) -> Result<Value> {
         let c = &self.clip;
         let mut r = json!({"offline":true,"certified":false,"status":"UNRESOLVED","seed":self.seed,"entry":c.entry,"shrine_visit":c.visit,"route":c.route,"start":c.start,"frames":c.n});
@@ -682,6 +689,10 @@ mod tests {
         let video = "【今日こそ完走したい】DQ9一人旅RTA [6oVqqZwrR-s].mp4";
         assert_eq!(recording(video, None).unwrap(), (None, Some(0x3276c)));
         assert!(recording(video, Some(0x32741)).is_err());
+        let solo = "一人旅 [9v5T9xkQM48].mp4";
+        assert_eq!(recording(solo, None).unwrap(), (None, Some(0x32741)));
+        assert!(recording(solo, Some(0x3276c)).is_err());
+        assert_eq!(recording("[9v5T9xkQM48] edit.mp4", None).unwrap().1, None);
         for name in [
             "test-SaCQ.mp4",
             "[6oVqqZwrR-s] edit.mp4",

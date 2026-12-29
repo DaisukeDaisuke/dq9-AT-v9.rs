@@ -207,14 +207,21 @@ impl Survey {
     // can run on any worker. Only the ordered reader owns the title cache.
     pub(crate) fn watch(&self, title: &Value, rgba: &[u8]) -> Result<Value> {
         ensure!(rgba.len() == 512 * 192 * 4, "invalid shrine image");
-        let keys = title["keys"].as_array();
-        let (name, marker, origin) = if keys.is_some_and(|a| a.iter().any(|k| k == "D04M03")) {
+        let keys = title["keys"].as_array().map_or(&[][..], Vec::as_slice);
+        let (name, marker, origin) = if keys.iter().any(|k| k == "D04M03") {
             (Some("D04M03"), None, None)
-        } else if keys.is_some_and(|a| {
-            a.iter()
-                .any(|k| k.as_str().is_some_and(|s| s.starts_with("D04")))
-        }) {
-            locate(&self.maps, title, &screen(rgba, 0))
+        } else if keys
+            .iter()
+            .any(|k| k.as_str().is_some_and(|s| s.starts_with("D04")))
+        {
+            let top = screen(rgba, 0);
+            // During combat the 3D scene can also contain blue/orange bars.
+            // Only the HUD rising over the 1F map witnesses a new contact.
+            if keys.iter().any(|k| k == "D04M02") && battle(&top) {
+                (Some("battle"), None, None)
+            } else {
+                locate(&self.maps, title, &top)
+            }
         } else {
             (None, None, None)
         };
