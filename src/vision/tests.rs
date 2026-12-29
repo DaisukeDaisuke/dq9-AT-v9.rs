@@ -208,7 +208,7 @@ fn hall_timing() {
             std::hint::black_box((a, b));
         }
         let t = Instant::now();
-        std::hint::black_box(bank.locate(&bot, &ids));
+        std::hint::black_box(bank.locate(&bot, &ids, true));
         elapsed[2] += t.elapsed();
     }
     eprintln!("1 second: room 1, room 2, monsters: {elapsed:?}");

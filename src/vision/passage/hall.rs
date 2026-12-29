@@ -67,7 +67,7 @@ impl Capture {
         matcher: &(Bank, Set<usize>),
         sample: bool,
     ) -> Vec<Value> {
-        let mut hits = matcher.0.locate(&image, &matcher.1);
+        let mut hits = matcher.0.locate(&image, &matcher.1, true);
         let measurements: Vec<_> = hits
             .iter()
             .map(|h| Sample {
@@ -153,7 +153,7 @@ impl Survey {
         let pin_screen = origin.zip(pin).map(|(o, p)| [o[0] + p[0], o[1] + p[1]]);
         let hits = if name == Some("D04M02") {
             let (bank, ids) = self.matcher.as_ref().ok_or("prepare hall first")?;
-            spots(&bank.locate(&screen(rgba, 1024), ids))
+            spots(&bank.locate(&screen(rgba, 1024), ids, true))
         } else {
             vec![]
         };

@@ -769,7 +769,7 @@ impl Vision {
             self.prev = name
         }
         let mut objects = if let Some(ids) = name.and_then(|k| self.allowed.get(k)) {
-            self.bank.locate(&bottom, ids)
+            self.bank.locate(&bottom, ids, name == Some("D04M02"))
         } else {
             vec![]
         };

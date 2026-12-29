@@ -1,8 +1,9 @@
-//! vision/rom_match.py: the same six proposal planes, pose and rival scores,
-//! neutral-model checks, re-levelling and overlap rejection. No AT input.
+//! vision/rom_match.py plus hall-only fog proposals. No AT input.
 use super::*;
 use rom::renderer;
 use std::array::from_fn;
+mod fog;
+type Rank = (f64, usize, Rect, Option<usize>);
 #[derive(Serialize)]
 pub(super) struct Hit {
     pub species: Option<usize>,
@@ -53,7 +54,20 @@ fn level(image: &Image) -> Option<Image> {
             .collect(),
     })
 }
-fn proposals(image: &Image) -> Vec<Rect> {
+fn blobs(im: &Image, pixels: impl Iterator<Item = bool>) -> Vec<Component> {
+    let mut mask = vec![false; im.data.len()];
+    for (i, on) in pixels.enumerate() {
+        if !on {
+            continue;
+        }
+        let (x, y) = (i % im.w, i / im.w);
+        for j in y.saturating_sub(1)..=(y + 1).min(im.h - 1) {
+            mask[j * im.w + x.saturating_sub(1)..=j * im.w + (x + 1).min(im.w - 1)].fill(true);
+        }
+    }
+    components(mask, im.w)
+}
+fn proposals(image: &Image, hall: bool) -> (Vec<Rect>, Vec<u8>) {
     let k = gaussian(1.1, 2);
     let mut quantized = vec![];
     let mut err = 0.;
@@ -73,37 +87,37 @@ fn proposals(image: &Image) -> Vec<Rect> {
         image.w,
         &[a, b, 1. - 2. * (a + b), b, a],
     );
-    let high: Vec<_> = image
-        .data
-        .iter()
-        .zip(sm)
-        .map(|(p, q)| {
-            (0..3)
-                .map(|k| p[k].abs_diff(q[k].round() as u8))
-                .max()
-                .unwrap()
-        })
-        .collect();
+    let mut high = Vec::with_capacity(sm.len());
+    let mut detail = Vec::new();
+    for (p, q) in image.data.iter().zip(sm) {
+        let diff = [0, 1, 2].map(|k| p[k].abs_diff(q[k].round() as u8));
+        high.push(*diff.iter().max().unwrap());
+        if hall {
+            // Bandages and metallic highlights survive in all channels.
+            // Do not join them to a coloured edge through one channel alone.
+            detail.push(if p[0].abs_diff(p[2]) < 45 {
+                *diff.iter().min().unwrap()
+            } else {
+                0
+            });
+        }
+    }
     let mut seen = Set::new();
     let mut boxes = vec![];
-    for threshold in [12, 20, 8, 16, 6, 45] {
-        let mut mask = vec![false; high.len()];
-        for (i, &diff) in high.iter().enumerate() {
-            let [_, g, r] = image.data[i];
-            if (if threshold == 45 {
-                r.saturating_sub(g)
-            } else {
-                diff
-            }) <= threshold
-            {
-                continue;
-            }
-            let (x, y) = (i % 256, i / 256);
-            for j in y.saturating_sub(1)..=(y + 1).min(191) {
-                mask[j * 256 + x.saturating_sub(1)..=j * 256 + (x + 1).min(255)].fill(true)
-            }
+    let red: Vec<_> = image
+        .data
+        .iter()
+        .map(|&[_, g, r]| r.saturating_sub(g))
+        .collect();
+    let planes = [12, 20, 8, 16, 6].map(|t| (&high, t));
+    for (plane, threshold) in planes
+        .into_iter()
+        .chain([(&red, 45), (&detail, 8), (&detail, 12)])
+    {
+        if plane.is_empty() {
+            continue;
         }
-        for comp in components(mask, 256) {
+        for comp in blobs(image, plane.iter().map(|&v| v > threshold)) {
             let [x, y, w, h] = comp.rect;
             let ratio = w as f64 / h as f64;
             if w.min(h) < 9
@@ -122,7 +136,10 @@ fn proposals(image: &Image) -> Vec<Rect> {
             }
         }
     }
-    boxes
+    (boxes, high)
+}
+fn camera_scale([_, y, _, h]: Rect) -> f32 {
+    1.08 + 0.005 * (y as f32 + h as f32 / 2.)
 }
 // INTER_AREA uses area weights when shrinking both axes, two taps when
 // enlarging. Only the camera crop is rounded back to 8-bit before patch().
@@ -244,6 +261,7 @@ struct Template {
     name: String,
     species: usize,
     neutral: bool,
+    body: Option<fog::Body>,
     bounds: [f32; 2],
     mask: Vec<f32>,
     texture: Vec<f32>,
@@ -303,6 +321,7 @@ impl Template {
             .collect();
         let energy = dot(chroma.as_flattened(), p.color.as_flattened());
         Self {
+            body: fog::Body::render(&v),
             name: v.name,
             species: v.species,
             neutral: false,
@@ -334,10 +353,10 @@ impl Template {
         if contour < 0.7 && texture < 0.35 {
             return 0.;
         }
-        let [_, y, w, h] = rect.map(|x| x as f32);
+        let [_, _, w, h] = rect.map(|x| x as f32);
         let ratio = (w / self.bounds[0]).ln();
         let vertical = (h / self.bounds[1]).ln();
-        let size = (ratio + vertical) / 2. - (1.08 + 0.005 * (y + h / 2.)).ln();
+        let size = (ratio + vertical) / 2. - camera_scale(rect).ln();
         let penalty = 0.55 * size * size + 0.32 * (ratio - vertical).powi(2);
         if self.neutral {
             if contour < 0.75 || variation >= 225. || variance <= 80. {
@@ -400,21 +419,21 @@ impl Bank {
     pub fn len(&self) -> usize {
         self.views.len()
     }
-    pub fn locate(&self, im: &Image, ids: &Set<usize>) -> Vec<Hit> {
+    pub fn locate(&self, im: &Image, ids: &Set<usize>, hall: bool) -> Vec<Hit> {
         let views: Vec<_> = self
             .views
             .iter()
             .filter(|t| ids.contains(&t.species))
             .collect();
         let mut ranked = vec![];
-        let proposals0 = proposals(im);
-        if proposals0.is_empty() || views.is_empty() {
+        let (proposals0, high) = proposals(im, hall);
+        if hall {
+            fog::compare(im, &high, &views, &mut ranked, self.threshold);
+        }
+        if (proposals0.is_empty() && ranked.is_empty()) || views.is_empty() {
             return vec![];
         }
-        let compare = |image: &Image,
-                       boxes: Vec<Rect>,
-                       extra: bool,
-                       ranked: &mut Vec<(f64, usize, Rect, Option<usize>)>| {
+        let compare = |image: &Image, boxes: Vec<Rect>, extra: bool, ranked: &mut Vec<Rank>| {
             let pixels: Vec<_> = image.data.iter().map(|p| p.map(f64::from)).collect();
             for rect in boxes {
                 let [x, y, w, h] = rect;
@@ -450,8 +469,24 @@ impl Bank {
                     continue;
                 }
                 let score = scores[best] as f64 - if extra { 0.04 } else { 0. };
-                if score < self.threshold {
+                if score < self.threshold
+                    || hall
+                        && t.body
+                            .as_ref()
+                            .is_some_and(|b| !b.plausible(image, rect, &high))
+                {
                     continue;
+                }
+                // A smooth stone wall can match the outer silhouette of
+                // bandages. Require detail throughout the proposed crop.
+                if hall && !t.neutral && t.body.is_none() {
+                    let sharp = (y..y + h)
+                        .flat_map(|j| &high[j * image.w + x..j * image.w + x + w])
+                        .filter(|&&v| v > 12)
+                        .count();
+                    if sharp * 6 < w * h {
+                        continue;
+                    }
                 }
                 let rival = views
                     .iter()
@@ -471,7 +506,7 @@ impl Bank {
         if views.iter().any(|t| t.neutral)
             && let Some(extra) = level(im)
         {
-            compare(&extra, proposals(&extra), true, &mut ranked)
+            compare(&extra, proposals(&extra, false).0, true, &mut ranked)
         }
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut hits = Vec::<Hit>::new();
