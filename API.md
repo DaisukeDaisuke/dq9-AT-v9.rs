@@ -1,0 +1,47 @@
+# API
+
+`Engine` は入力 ROM、マイクロスライド、屋外セッション、映像の追跡状態を保持します。`query(string)` は JSON オブジェクトを1つ受け、JSON 文字列を返します。JS では入力不正は例外です。デモの入力欄は配列も受け付け、要素順に `query` を呼びます。ROM 不要の処理では `new Engine(new Uint8Array())` を使用できます。
+
+AT は**消費後の番号**です。ビット0は進入候補にはなりますが抽選ではありません。`Z` は当該フィールド進入、`A` は現在、`B` は種族を読んだ番号、`Y=A-Z`、`d=A-B`。座標は指定がない限り Q12 `[x,y,z]`、向きは Q12 のベクトルです。`seed` は u32、十進文字列または `0x...`。観測区間と seed の出所は呼び出し側で確認してください。映像ファイル名からの推測は行いません。
+
+## 単発クエリ
+
+| `op` | 入力・意味 |
+|---|---|
+| `solve`（省略可） | [conditional.json](examples/conditional.json) と同じ形式。`warp_search` 以外に `plans:[{name,updates:[[反復数,実ms,位置,向き],…]}]` も可。`blocked_updates` の有無による更新順の違いを維持。 |
+| `route_floor` | [route-evidence.json](examples/route-evidence.json) に `op` を追加。`loads:true` で容器の登録成功、`atlas_loads:true` で台帳の通常読込成功を仮定。併用不可。`lower` と `minimum_gain` は別表現で、加算禁止。 |
+| `entry_floor` | `origin,lower,episodes`。時刻が重ならない同一 `origin` の各区間に `reason,start,end,distinct_births,empty_start,other_required` を指定。 |
+| `map_load` | `key`（地図キーまたはID）、任意の `story:[章,段階,枝], night, flags, inactive_quests, spring, uncollected, mode`。`mode` は `normal`, `no_markers`, `npc_only`。共有条件ごとに NPC とスプライトの組を集計。単独の台帳評価は ROM 不要。 |
+| `load_route` | `steps` に [shrine-loads.json](examples/shrine-loads.json) のような `map_load` 条件の配列。初訪問の例の `load_draws:[32]` は **読込部分のみ**。 |
+| `pickup_timer` | [pickup-timer.json](examples/pickup-timer.json) に `op` を追加。任意の `spring`（0〜7）。時計境界で機会を否定できなければ `pickup_clock_unresolved`。 |
+| `pickup_schedule` | `spring,initial,calls`。`initial` に `seconds,index,sweep,window_start`、各呼出しに `pts,effective_ms` と必要に応じ `full,special`。通常の満杯不明は再抽選機会だけ `[0,2]`。 |
+| `clock_cells` | `zone,increments`。生成時計の更新量列（0〜50 ms）から、空進入時計の比較結果が同じ整数閉区間を返す。 |
+| `pin_paths` | `map` は `F05`,`F06`,`D04M02`。`cues:[{f,pin,angle},…]` は連続したフレーム、ROM 原点相対の符号付き地図ピクセル `[x,z]` とタッチ角（1周 `0x6488`）。欠測は `null`。`biases,width,beam,exit,cadence,pad_preview,party_size` を指定可。戻り値の `ticks` は下記の `segments` 等で使用可能。`exit` の既定は F05 のみ真。範囲を切った事後の軌跡候補で、網羅性は保証しない。 |
+
+## 永続マイクロスライド
+
+完全な呼出し例は [tests/wasm.mjs](tests/wasm.mjs)。
+
+1. `start`: [micro.json](examples/micro.json) を参照。`zone` は ROM の地図番号（`20005`, `20006`, `7402` など）または `{nodes,groups}`。自前の `nodes` は ROM 同様に整数ワールド座標、`adj` は配列添字。`rules` は種族番号から `[mode,speed,detection,high,low]`。`motion` は ROM があれば既定で真。各 `origins` は `entry_window:[lo,hi]` または `entries:[…]` と空の初期 `clock`（0〜999 ms）。`cap` はテープ末尾、`branch_budget` と `graph_budget` は計算予算であって観測上限ではない。
+2. `update`: `pts` と全生存レーンの `segments:{名前:{xyz,ticks,marker_ok}}`、同時観測の選択肢 `frames` を渡します。`frames:[[]]` は観測なしであり、空フィールドではありません。各観測は `{track,species:[候補ID,…],relative:[xmin,xmax,zmin,zmax],span?:[left,right]}`。同じフレームでの対応は単射。`span` は同じ履歴の平面カメラ制約です。`marker_ok` の既定は真。
+3. 各 `tick` は `pts,xyz,facing,home,tod` が必須。`home` はプレイヤーの保持ノードの添字。既定は `true_ms:33,effective_ms:33,ticks:2,pickup:[0],party:[],generate:true,move:true,register:true`。生成だけ移動前なら `before:{xyz,facing,home,party}`。任意で `zone,retainers,wall_slots`。更新順は生成→共有採取→スロット順の移動・消滅。前回の時点を再利用せず、今回時点を超える更新も渡さないでください。
+4. `transfer`: 新規進入・戦闘復帰を確認した場合のみ。`pts,zone,entries:{レーン:{xyz,clock,gaps:[…]}}`。`gaps` は全体にも指定可能。親別なら各レーンの `by_parent` に `Field` 昇順の消費数配列を渡します。`null` は未解決、`[0]` は0と判明した場合。暗転を追加の生成機会にしません。
+5. `decision`: 最終判定。`feedback` は進入から各観測時点までのレーン別の支持 AT 配列です。任意の `current:[…]` で終点の条件を絞れます。`explain` は `a` を指定し、同じ履歴に沿った進入・出生・消滅・観測境界の一例を返します。`UNRESOLVED` の場合は更新途中の候補を公開せず、`feedback` は最後に成立した時点までです。
+6. `hall_tracks`: 現セッションの支持を入口とする**非破壊・オフライン**診断。`ticks:{レーン:[…]}` の `pts` は絶対フレーム番号、`samples:{フレーム:[{foot:[u,v],species:IDまたはnull},…]}`、`checkpoints:[…]`、任意の `start`（動画秒）、`dense`（別標本列）、`windows:{track:[lo,hi]}`。`tracked` を厳密結果として残し、単独ラベルで矛盾した場合に限り、そのラベルだけを抜いた `label_probe` を別に返します。位置は捨てず後続の目撃も照合します。`retrospective` は転送直前への支持を転送カット番号で表示します。ライブ判定には戻しません。
+
+## 屋外観測と映像
+
+```js
+const load = async name => (await fetch(`./examples/${name}.json`)).json();
+const config = await load('clocked');
+config.clocked.sweep.timer = await load('pickup-timer'); // 仮の値。実測と区別する
+run({op:'online',config});
+run({op:'vision',hz:15,right_edge:[242,250]});
+// 正規化済みの全フレームに対して1回ずつ。PTS は秒。
+const row = JSON.parse(engine.frame(pts,rgba));
+```
+
+- `vision` は ROM から地名、地図と敵姿勢バンクを作成し追跡を開始します。`right_edge` は任意、`threshold` の既定は 0.65。`online` なしなら観測のみです。`frame` は 512×192、左が上画面、右が下画面の RGBA。検出間引き時には JSON の `null` を返し、方向手がかりはその前に処理します。地名・敵画像の照合に AT は使いません。
+- 既存の認識器から渡す場合は `cue` に `pts,target`（角度または `null`）、`observe` に `pts,map,player_xz,objects`。`player_xz` は `[[xmin,xmax],[zmin,zmax]]` または `null`。各物体は `track,samples,species,foot`、任意の `new_configuration,xywh` を持ちます。`observe` の `cues:[[pts,target],…]` でまとめても構いません。同じ手がかりを二重に渡さないでください。
+- `online` は `clocked` 専用です。時計なしの [clocked.json](examples/clocked.json) だけでは再抽選を除外できません。外部時計と `sweep.phases` の併用は禁止。`clocked.walk_proof` に [walk-proof.json](examples/walk-proof.json) を渡す場合は `gaps` / `to_shrine` を削除してください。操作候補を使うときは `warp_search.blocked_updates` を明記します。
+- `arrival` は F06 の最後の観測から広間までを判定します。`frame` 経由では D04M01 検出時に1回だけ実行します。`to_shrine` は総差の配列または `{loaded_rank_sizes:[…],other:[…]}`。総差とその内訳を二重加算しません。`D04M02` の後発の目撃を進入前の判定に使いません。

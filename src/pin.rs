@@ -1,0 +1,505 @@
+//! Offline pin_motion proposals. The beam ranks trajectories, never AT bits.
+use super::*;
+use field::{Pose, Tick};
+use std::collections::VecDeque;
+type Pin = [i64; 2];
+type Box3 = [[i64; 2]; 3];
+#[derive(Deserialize)]
+struct Cue {
+    f: i64,
+    pin: Option<Pin>,
+    angle: Option<i64>,
+}
+#[derive(Clone, Copy)]
+struct State {
+    player: Player,
+    target: i64,
+    running: bool,
+}
+impl State {
+    fn entrance(p: Player) -> Self {
+        Self {
+            player: p,
+            target: p.yaw,
+            running: false,
+        }
+    }
+    fn advance(self, cmd: Option<i64>, m: &Motion, ticks: i64, limit: i64) -> Self {
+        let delta = |yaw: i64| {
+            let d = self.target - yaw;
+            if d.abs() <= TAU / 2 {
+                d
+            } else if d > 0 {
+                d - TAU
+            } else {
+                d + TAU
+            }
+        };
+        let turn = 0x324 * ticks;
+        let yaw = (self.player.yaw + delta(self.player.yaw).clamp(-turn, turn)).rem_euclid(TAU);
+        let bound = mul(limit, Q - (delta(yaw).abs() * Q + TAU / 4) / (TAU / 2));
+        let v = self.player.speed;
+        let p = along(self.player.p, m.face(yaw), v.clamp(0, bound) * ticks);
+        let dv = 40 * ticks;
+        let speed = if self.running {
+            if v < limit { v + dv } else { limit.max(v - dv) }
+        } else if v > 0 {
+            v - dv
+        } else {
+            0
+        };
+        Self {
+            player: Player { p, yaw, speed },
+            target: cmd.unwrap_or(self.target).rem_euclid(TAU),
+            running: cmd.is_some(),
+        }
+    }
+    fn distance(self, other: State) -> i64 {
+        length(horizontal(sub(self.player.p, other.player.p)))
+    }
+}
+fn interval(p: i64, scale: i64) -> [i64; 2] {
+    let low = p * Q - if p <= 0 { Q - 1 } else { 0 };
+    let high = p * Q + if p >= 0 { Q - 1 } else { 0 };
+    [
+        (low * Q - Q / 2 + scale - 1).div_euclid(scale),
+        ((high + 1) * Q - Q / 2 - 1).div_euclid(scale),
+    ]
+}
+fn loss(before: State, after: State, prev: Option<Pin>, now: Option<Pin>, scale: i64) -> f64 {
+    let Some(pin) = now else { return 0. };
+    let residual = |p: State, v: Pin, i: usize| {
+        let [lo, hi] = interval(v[i], scale);
+        let x = p.player.p[i * 2];
+        (lo - x).max(x - hi).max(0) as f64 * scale as f64 / (Q * Q) as f64
+    };
+    let err = [0, 1].map(|i| residual(after, pin, i));
+    let mut cost = err.iter().map(|e| (e * e).min(4.)).sum::<f64>();
+    if let Some(old) = prev {
+        for i in 0..2 {
+            if pin[i] != old[i] {
+                cost += (residual(before, old, i).powi(2) + err[i].powi(2)).min(4.)
+            }
+        }
+    }
+    cost
+}
+fn blocks(cues: &[Cue]) -> Vec<(usize, usize, bool, bool)> {
+    let mut out = vec![];
+    let mut start = 0;
+    while start < cues.len() {
+        let touch = cues[start].angle.is_some();
+        let mut end = start + 1;
+        while end < cues.len() && cues[end].angle.is_some() == touch {
+            end += 1
+        }
+        let mut prev = None;
+        let mut first = start;
+        let defer = !touch && end - start <= 12 && end < cues.len();
+        for (j, c) in cues.iter().enumerate().take(end).skip(start) {
+            if (touch && j > start && (j - start) % 32 == 0)
+                || (!touch
+                    && end - start > 12
+                    && c.pin.is_some()
+                    && prev.is_some()
+                    && c.pin != prev)
+            {
+                out.push((first, j, touch, defer));
+                first = j
+            }
+            if c.pin.is_some() {
+                prev = c.pin
+            }
+        }
+        out.push((first, end, touch, defer));
+        start = end
+    }
+    out
+}
+#[derive(Clone)]
+struct Path {
+    start: i64,
+    bias: i64,
+    score: f64,
+    poses: Vec<State>,
+    commands: Vec<Option<i64>>,
+    contact: Option<i64>,
+}
+fn diverse(mut paths: Vec<Path>, limit: usize, rank: impl Fn(&Path) -> f64) -> Vec<Path> {
+    paths.sort_by_cached_key(|p| OrderedFloat(rank(p)));
+    let mut seen = Set::new();
+    let (mut selected, mut rest) = (vec![], vec![]);
+    for p in paths {
+        let key = (
+            p.start,
+            p.poses
+                .iter()
+                .step_by(32)
+                .map(|s| (s.player.p[0] >> 9, s.player.p[2] >> 9))
+                .collect::<Vec<_>>(),
+        );
+        if seen.insert(key) {
+            selected.push(p);
+            if selected.len() == limit {
+                break;
+            }
+        } else {
+            rest.push(p)
+        }
+    }
+    selected.extend(rest.into_iter().take(limit - selected.len()));
+    selected
+}
+struct Search<'a> {
+    cues: Vec<Cue>,
+    motion: &'a Motion,
+    scale: i64,
+    exit: Option<Box3>,
+    cadence: Map<i64, i64>,
+}
+fn inside(p: Point, b: Box3) -> bool {
+    p.iter().zip(b).all(|(&x, [l, r])| l <= x && x <= r)
+}
+impl Search<'_> {
+    fn extend(&self, parent: &Path, begin: usize, end: usize, bias: i64, key: Option<i64>) -> Path {
+        let mut path = parent.clone();
+        let touch = self.cues[begin].angle.is_some();
+        path.bias = bias;
+        if touch {
+            path.score += 0.025 * ((bias - parent.bias) as f64 / 64.).powi(2)
+        } else if parent.commands.last().is_some_and(|&k| k != key) {
+            path.score += 0.15
+        }
+        for j in begin..end {
+            let c = &self.cues[j];
+            let cmd = c.angle.map(|a| (a + bias).rem_euclid(TAU)).or(key);
+            let ticks = *self.cadence.get(&c.f).unwrap_or(&2);
+            let prev = *path.poses.last().unwrap();
+            let next = if ticks == 0 {
+                prev
+            } else {
+                prev.advance(cmd, self.motion, ticks, 393)
+            };
+            path.score += loss(
+                prev,
+                next,
+                j.checked_sub(1).and_then(|i| self.cues[i].pin),
+                c.pin,
+                self.scale,
+            );
+            path.poses.push(next);
+            path.commands.push(cmd);
+            if self.exit.is_some_and(|b| inside(next.player.p, b)) {
+                path.contact = Some(c.f);
+                break;
+            }
+        }
+        path
+    }
+    fn infer(
+        &self,
+        p: Player,
+        biases: &[i64],
+        width: usize,
+        beam: usize,
+        preview: usize,
+    ) -> Result<(Vec<Path>, Value)> {
+        let cues = &self.cues;
+        ensure!(
+            width > 0
+                && width <= beam
+                && !cues.is_empty()
+                && !biases.is_empty()
+                && cues.windows(2).all(|w| w[0].f + 1 == w[1].f),
+            "invalid pin samples or beam"
+        );
+        let origin = State::entrance(p);
+        let ray = cues
+            .iter()
+            .position(|c| c.angle.is_some())
+            .unwrap_or(cues.len());
+        ensure!(
+            preview == 0 || self.exit.is_none() && ray == cues.len(),
+            "pad preview requires a pad-only clip without exit search"
+        );
+        let mut frontier = vec![];
+        let mut done = vec![];
+        let (mut expanded, mut pruned) = (0, 0);
+        for (first, end, touch, defer) in blocks(cues) {
+            let mut candidates = vec![];
+            for i in first..end.min(ray + 6).min(12) {
+                let idle = (0..i)
+                    .map(|j| {
+                        loss(
+                            origin,
+                            origin,
+                            j.checked_sub(1).and_then(|k| cues[k].pin),
+                            cues[j].pin,
+                            self.scale,
+                        )
+                    })
+                    .sum();
+                frontier.push(Path {
+                    start: cues[i].f,
+                    bias: 0,
+                    score: idle,
+                    poses: vec![origin],
+                    commands: vec![],
+                    contact: None,
+                })
+            }
+            for parent in frontier {
+                let i = first.max((parent.start - cues[0].f) as usize);
+                let choices: Vec<_> = if touch {
+                    biases
+                        .iter()
+                        .filter(|&&b| {
+                            parent.commands.is_empty()
+                                || cues[first - 1].angle.is_none()
+                                || b.abs_diff(parent.bias) <= 64
+                        })
+                        .map(|&b| (b, None))
+                        .collect()
+                } else {
+                    self.motion
+                        .dpad
+                        .iter()
+                        .copied()
+                        .map(Some)
+                        .chain([None])
+                        .filter(|k| !parent.commands.is_empty() || k.is_some())
+                        .map(|k| (parent.bias, k))
+                        .collect()
+                };
+                for (b, key) in choices {
+                    let child = self.extend(&parent, i, end, b, key);
+                    expanded += 1;
+                    if let Some(f) = child.contact {
+                        if !cues
+                            .iter()
+                            .skip((f - cues[0].f) as usize + 9)
+                            .any(|c| c.pin.is_some())
+                        {
+                            done.push(child)
+                        }
+                    } else {
+                        candidates.push(child)
+                    }
+                }
+            }
+            let n = candidates.len();
+            frontier = if preview > 0 && end < cues.len() {
+                diverse(candidates, beam, |p| {
+                    self.extend(
+                        p,
+                        end,
+                        end.saturating_add(preview).min(cues.len()),
+                        p.bias,
+                        *p.commands.last().unwrap(),
+                    )
+                    .score
+                })
+            } else if defer {
+                candidates
+            } else {
+                diverse(candidates, beam, |p| p.score)
+            };
+            pruned += n - frontier.len()
+        }
+        if self.exit.is_some() {
+            frontier = done
+        }
+        let dropped = frontier.len().saturating_sub(width);
+        Ok((
+            diverse(frontier, width, |p| p.score),
+            json!({"expanded":expanded,"beam_dropped":pruned,"output_dropped":dropped}),
+        ))
+    }
+    fn ticks(&self, path: &Path, z: &Zone, size: usize) -> Vec<Tick> {
+        let leader = path.poses[0];
+        let mut line: Vec<_> = (1..size)
+            .map(|_| Follower {
+                state: leader,
+                trail: VecDeque::new(),
+                limit: 393,
+            })
+            .collect();
+        let home = (0..z.nodes.len())
+            .min_by_key(|&i| sq(sub(leader.player.p, z.nodes[i].pos())))
+            .unwrap();
+        let mut prev = Pose {
+            xyz: leader.player.p,
+            facing: self.motion.face(leader.player.yaw),
+            home,
+            party: line.iter().map(|x| x.state.player.p).collect(),
+        };
+        let mut after = path.poses[1..].to_vec();
+        if path.contact.is_some() {
+            for _ in 0..8 {
+                after.push(after.last().unwrap().advance(None, self.motion, 2, 393))
+            }
+        }
+        let mut ticks = vec![];
+        for (i, &state) in after.iter().enumerate() {
+            let f = path.start + i as i64;
+            let active = path.contact.is_none_or(|k| f <= k);
+            let k = if active {
+                *self.cadence.get(&f).unwrap_or(&2)
+            } else {
+                2
+            };
+            if k == 0 {
+                continue;
+            }
+            let mut ahead = state;
+            for member in &mut line {
+                member.step(ahead, self.motion, k);
+                ahead = member.state
+            }
+            let xyz = state.player.p;
+            let pose = Pose {
+                xyz,
+                facing: self.motion.face(state.player.yaw),
+                home: z.node_at(xyz),
+                party: line.iter().map(|x| x.state.player.p).collect(),
+            };
+            let ms = if k == 3 { 50 } else { 33 };
+            ticks.push(Tick {
+                pts: OrderedFloat(f as f64),
+                pose: pose.clone(),
+                tod: 1,
+                true_ms: ms,
+                effective_ms: ms,
+                ticks: k,
+                pickup: vec![0],
+                generate: active,
+                move_: true,
+                register: true,
+                before: Some(prev),
+                zone: 0,
+                retainers: None,
+                wall_slots: vec![],
+            });
+            prev = pose
+        }
+        ticks
+    }
+}
+struct Follower {
+    state: State,
+    trail: VecDeque<State>,
+    limit: i64,
+}
+impl Follower {
+    fn step(&mut self, ahead: State, m: &Motion, k: i64) {
+        let mut p = self.state.advance(None, m, k, self.limit);
+        if self.trail.is_empty() {
+            if ahead.player.p == p.player.p {
+                self.state = p;
+                return;
+            }
+            self.trail.push_back(ahead)
+        }
+        if ahead.distance(*self.trail.back().unwrap()) > 0x800 {
+            self.trail.push_back(ahead);
+            if self.trail.len() == 17 {
+                self.trail = VecDeque::from([ahead])
+            }
+        }
+        let pending = self.trail.len() - 1;
+        self.limit = if pending > 2 {
+            0x24d
+        } else if pending <= 1 {
+            0x9d
+        } else {
+            393
+        };
+        if pending > 0 || ahead.distance(p) > 0x800 + 0xb33 {
+            let target = self.trail[0];
+            p.target = m.bearing(unit(horizontal(sub(target.player.p, p.player.p))));
+            p.running = true;
+            if pending > 0 && target.distance(p) <= 0x800 {
+                self.trail.pop_front();
+            }
+        }
+        self.state = p
+    }
+}
+pub fn clock_cells(z: &Zone, inc: impl IntoIterator<Item = i64>) -> Result<Vec<[i64; 2]>> {
+    let mut thresholds = Set::from([1000]);
+    thresholds.extend(
+        z.groups
+            .iter()
+            .filter(|g| g.delay > 1)
+            .map(|g| 1000 * g.delay),
+    );
+    let mut cuts = Set::from([0, 1000]);
+    let mut elapsed = 0;
+    for d in inc {
+        ensure!((0..=50).contains(&d), "invalid generator increment");
+        elapsed += d;
+        cuts.extend(
+            thresholds
+                .iter()
+                .map(|t| t - elapsed)
+                .filter(|x| (1..1000).contains(x)),
+        )
+    }
+    Ok(cuts
+        .iter()
+        .zip(cuts.iter().skip(1))
+        .map(|(&x, &y)| [x, y - 1])
+        .collect())
+}
+pub fn infer(rom: &Rom, v: &Value) -> Result<Value> {
+    let name = text(&v["map"])?;
+    let zone = match name {
+        "F05" => 20005,
+        "F06" => 20006,
+        "D04M02" => 7402,
+        _ => return Err("unsupported map".into()),
+    };
+    let z = rom.zone(zone)?;
+    let p = *rom.entries.get(name).ok_or("missing entry")?;
+    let scale = rom::maps::maps(rom)?[name].scale;
+    let exit = if read!(v, "exit", bool, name == "F05") {
+        ensure!(rom.sha1 == atlas::data()["rom_sha1"], "atlas mismatch");
+        let k = if name == "F05" { "F05>F06" } else { "F06>D04" };
+        Some(read!(atlas::data()["walk_edges"][k]["exit_box_q12"], Box3))
+    } else {
+        None
+    };
+    let cadence = read!(v,"cadence",Map<i64,i64>,Map::new());
+    ensure!(
+        cadence.values().all(|k| (0..=3).contains(k)),
+        "invalid cadence"
+    );
+    let size = read!(v, "party_size", usize, 1);
+    ensure!((1..=4).contains(&size), "invalid party size");
+    let search = Search {
+        cues: read!(v["cues"], Vec<Cue>),
+        motion: &rom.motion,
+        scale,
+        exit,
+        cadence,
+    };
+    let biases = read!(v, "biases", Vec<i64>, (-128..=128).step_by(32).collect());
+    let (paths, stats) = search.infer(
+        p,
+        &biases,
+        read!(v, "width", usize, 12),
+        read!(v, "beam", usize, 64),
+        read!(v, "pad_preview", usize, 0),
+    )?;
+    let mut out = vec![];
+    for path in paths {
+        let ticks = search.ticks(&path, &z, size);
+        let cells = clock_cells(&z, ticks.iter().map(|t| t.true_ms))?;
+        out.push(json!({
+            "start":path.start,"bias":path.bias,"cost":path.score,"contact":path.contact,
+            "commands":path.commands,"ticks":ticks,"clock_cells":cells,
+            "poses":path.poses[1..].iter().map(|p|[p.player.p[0],p.player.p[2]]).collect::<Vec<_>>()
+        }))
+    }
+    Ok(json!({"stats":stats,"paths":out,"certified":false,"offline":true}))
+}

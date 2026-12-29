@@ -1,0 +1,6 @@
+/target/
+/pkg/
+*.nds
+*.mp4
+*.mkv
+__pycache__/
