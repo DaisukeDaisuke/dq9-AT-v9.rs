@@ -14,8 +14,10 @@
 | `rom/renderer/`, `vision/titles.py`, `vision/rom_match.py`, `rta_node_input.py`, `live.Route/Tracks/Configurations` | `src/rom/renderer.rs`, `src/vision.rs`, `src/vision/matcher.rs`。ROM 姿勢・材質と CPU ラスタ、地名・地図照合、候補矩形、色・輪郭・テクスチャ採点と追跡。 |
 | `player/pin_motion.py`, `player/follow_trail.py`, `relative_field.clock_cells`, `validation/prism/pin_passage.ticks` | `src/pin.rs`。タッチと十字キーの提案、同行者の履歴、生成前後の姿勢、入口時計セル。 |
 | `validation/prism/hall_tracks.py`, `route_chain.compare_tracks` | `src/micro/hall.rs`。同時の足元を共通のカメラ角で照合。位置で拘束してから消費ゼロの再照会で種を確定。矛盾した単独ラベルの保留は独立の診断。 |
+| `auto_passage`, `map_index`, `first_walk`, `east_entry`, `map_cues` | `src/vision/{passage,cues}.rs`。地名系列、地図照合、歩行・移動呪文等の進入、ピンとタッチ観測。 |
+| `palettes`, `observer`, `confirm`, `binding`, `edge_axes`, `pin_passage`, `dag_edge`, `axis_retry`, `seeded_passage`, `requery`, `occupancy_edge` の屋外既定経路 | `src/rom/renderer.rs`, `src/vision/prism.rs`, `src/passage.rs`, `src/passage/requery.rs`。東から西への転送・西終端での画像再照会と東への支持の投影。[比較条件と残件](PASSAGE.md)。 |
 
-**移植対象外・未接続**：過去の `retired/`、旧 `--legacy` の粗い観測間隔モデル、旧 SQLite/CSV の研究用経路、台帳の再生成、全 `validation/` コマンドの互換 CLI は含みません。`auto_passage` の長時間録画の自動区間抽出、PRISM の画像からのピン・敵色・出生パルスの一括抽出と再照会の全工程は未接続です。`pin_paths` は測定済み手がかり、`hall_tracks` は候補の更新列・画像検出・必要なら出生窓を受け取ります。通常の `vision` → `online` はこれとは別の逐次経路です。`live-hypothesis.json` と `templates.json` は原資料であり現 API の実行例ではありません。
+**移植対象外・未接続**：過去の `retired/`、旧 `--legacy` の粗い観測間隔モデル、旧 SQLite/CSV の研究用経路、台帳の再生成、全 `validation/` コマンドの互換 CLI は含みません。`auto_passage` から `pin_hall.tail` 以降の広間への継続、広間の出生パルス・密な標本の自動抽出は未接続です。`hall_tracks` は候補の更新列・画像検出・必要なら出生窓を受け取ります。`vision` → `online` は別の逐次経路です。`live-hypothesis.json` と `templates.json` は原資料であり現 API の実行例ではありません。
 
 ## 互換性のための扱い
 

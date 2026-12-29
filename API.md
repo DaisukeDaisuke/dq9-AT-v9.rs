@@ -2,7 +2,16 @@
 
 `Engine` は入力 ROM、マイクロスライド、屋外セッション、映像の追跡状態を保持します。`query(string)` は JSON オブジェクトを1つ受け、JSON 文字列を返します。JS では入力不正は例外です。デモの入力欄は配列も受け付け、要素順に `query` を呼びます。ROM 不要の処理では `new Engine(new Uint8Array())` を使用できます。
 
-AT は**消費後の番号**です。ビット0は進入候補にはなりますが抽選ではありません。`Z` は当該フィールド進入、`A` は現在、`B` は種族を読んだ番号、`Y=A-Z`、`d=A-B`。座標は指定がない限り Q12 `[x,y,z]`、向きは Q12 のベクトルです。`seed` は u32、十進文字列または `0x...`。観測区間と seed の出所は呼び出し側で確認してください。映像ファイル名からの推測は行いません。
+AT は**消費後の番号**です。ビット0は進入候補にはなりますが抽選ではありません。`Z` は当該フィールド進入、`A` は現在、`B` は種族を読んだ番号、`Y=A-Z`、`d=A-B`。座標は指定がない限り Q12 `[x,y,z]`、向きは Q12 のベクトルです。`seed` は u32、十進文字列または `0x...`。観測区間と seed の出所は呼び出し側で確認してください。`passage_index` と `survey` のみ、[既知の録画 ID](README.md) の完全一致で初期 seed を補います。指定値と矛盾した場合はエラーです。
+
+## 自動通過解析
+
+[public/web/auto.js](public/web/auto.js) はトップページ、画面共有・カメラ、録画で共用する呼出し例。`Engine.scan` と `Engine.passage_frame` は JSON に画像を埋め込まず `Uint8Array` を受け取ります。
+
+1. `survey`：ROM 読込後に 1 回。`video`（拡張子付きの録画名）、`seed` は任意。`touch_origin:[128,107]`、索引の固定 `fps` を省略すると同期フレームの間隔を想定。分析対象ごとに初期化。`passage_index` は ROM 不要で `visits:[{first,last,keys},…]` から同じ通過窓と `shrine_visit` を返す単体版。
+2. 長時間録画のみ：`engine.scan(pts,rgba)` を実 PTS 昇順で呼ぶ。左画面上部の 256×18 または横並び 512×192。`scan_result` で `visits` と `passages:[{window:[start,stop,anchor],shrine_visit},…]`。地名だけでは進入としない。
+3. 区間ごとに `passage_start`（`start` は秒、任意の `anchor,shrine_visit`）。横並び 512×192、30 Hz の各実画像を `JSON.parse(engine.passage_frame(pts,rgba))` に渡す。`null` または `f,map,title,cue,pin_screen,spots,entry,ready,reason`。`ready:true` で止め、再利用時は次の `passage_start` から。カット番号 `f` は各区間の先頭を0とする映像標本番号。ゲーム内更新番号ではない。
+4. `passage_finish` は測定結果、`passage_solve` は加えて屋外 DAG を実行。`measurements:true` で両区間の `cues,spots`、`save_support:true` で各カットの十六進マスク。`entry_window:[0,59999]` は両端を含む（実装上 `hi<100000`）、`requery:false` は v6 `--no-requery` 比較用。`SUPPORTED` なら `current` が西終端の AT 候補、`retrospective.F05` は東出口側の事後支持。`CONTRADICTION` と `UNRESOLVED` を区別し、東の位置の一部を外した `axis_retry` は別の条件付き診断。ここで得た `current` だけを新しい屋内セッションの初期値にしない。
 
 ## 単発クエリ
 
@@ -16,7 +25,7 @@ AT は**消費後の番号**です。ビット0は進入候補にはなります
 | `pickup_timer` | [pickup-timer.json](examples/pickup-timer.json) に `op` を追加。任意の `spring`（0〜7）。時計境界で機会を否定できなければ `pickup_clock_unresolved`。 |
 | `pickup_schedule` | `spring,initial,calls`。`initial` に `seconds,index,sweep,window_start`、各呼出しに `pts,effective_ms` と必要に応じ `full,special`。通常の満杯不明は再抽選機会だけ `[0,2]`。 |
 | `clock_cells` | `zone,increments`。生成時計の更新量列（0〜50 ms）から、空進入時計の比較結果が同じ整数閉区間を返す。 |
-| `pin_paths` | `map` は `F05`,`F06`,`D04M02`。`cues:[{f,pin,angle},…]` は連続したフレーム、ROM 原点相対の符号付き地図ピクセル `[x,z]` とタッチ角（1周 `0x6488`）。欠測は `null`。`biases,width,beam,exit,cadence,pad_preview,party_size` を指定可。戻り値の `ticks` は下記の `segments` 等で使用可能。`exit` の既定は F05 のみ真。範囲を切った事後の軌跡候補で、網羅性は保証しない。 |
+| `pin_paths` | `map` は `F05`,`F06`,`D04M02`。F05 は `entry:"walk"` で町からの通常進入、`entry:"zoom"`（従来の省略時）で移動呪文等の固定進入。`cues:[{f,pin,angle},…]` は連続したフレーム、ROM 原点相対の符号付き地図ピクセル `[x,z]` とタッチ角（1周 `0x6488`）。欠測は `null`。`biases,width,beam,exit,cadence,pad_preview,party_size` を指定可。戻り値の `ticks` は下記の `segments` 等で使用可能。`exit` の既定は F05 のみ真。範囲を切った事後の軌跡候補で、網羅性は保証しない。 |
 
 ## 永続マイクロスライド
 
