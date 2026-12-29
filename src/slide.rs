@@ -34,16 +34,19 @@ pub struct Support {
     pub bits: Bits,
     pub edges: Vec<Edge>,
     pub boundary: Option<Field>,
+    pub source: Option<(&'static str, usize)>,
 }
 #[derive(Default)]
-pub struct Graph(pub Vec<Support>);
+pub struct Graph(pub Vec<Support>, pub(crate) bits::Pool);
 impl std::ops::Index<Id> for Graph {
     type Output = Support;
     fn index(&self, i: Id) -> &Support {
         &self.0[i]
     }
 }
-type Memo = Map<(Id, Time, Bits), Id>;
+// A single species guard can reach thousands of old nodes. Store the
+// full-width mask once, not once per incoming edge in a long recording.
+type Memo = Map<(Time, Bits), Map<Id, Id>>;
 impl Graph {
     pub fn root(&mut self, bits: Bits) -> Id {
         let id = self.0.len();
@@ -51,31 +54,48 @@ impl Graph {
             bits,
             edges: vec![],
             boundary: None,
+            source: None,
         });
         id
     }
-    pub fn merge(&mut self, edges: Vec<Edge>, boundary: Option<Field>) -> Id {
+    pub fn merge(&mut self, mut edges: Vec<Edge>, boundary: Option<Field>) -> Id {
         if boundary.is_none() && edges.len() == 1 {
             let e = &edges[0];
             if e.width == 0 && e.despawns.is_empty() && e.mask == self[e.parent].bits {
                 return e.parent;
             }
         }
-        let bits = union(edges.iter().map(|e| e.mask.clone()));
+        for edge in &mut edges {
+            self.1.share(&mut edge.mask)
+        }
+        let mut bits = union(edges.iter().map(|e| e.mask.clone()));
+        self.1.share(&mut bits);
         let id = self.0.len();
         self.0.push(Support {
             bits,
             edges,
             boundary,
+            source: None,
+        });
+        id
+    }
+    pub fn transfer_origin(&mut self, parent: Id, name: &'static str, lane: usize) -> Id {
+        let id = self.0.len();
+        let bits = self[parent].bits.clone();
+        self.0.push(Support {
+            edges: vec![Edge::plain(parent, bits.clone(), 0)],
+            bits,
+            boundary: None,
+            source: Some((name, lane)),
         });
         id
     }
     // Postorder, not recursive: a video may contain thousands of active cuts.
     fn constrain(&mut self, root: Id, born: Time, guard: &Bits, memo: &mut Memo) -> Id {
-        let key = |i| (i, born, guard.clone());
+        let memo = memo.entry((born, guard.clone())).or_default();
         let mut stack = vec![(root, false)];
         while let Some((id, ready)) = stack.pop() {
-            if memo.contains_key(&key(id)) {
+            if memo.contains_key(&id) {
                 continue;
             }
             if !ready {
@@ -94,7 +114,7 @@ impl Graph {
                 if let Some(b) = e.birth.as_ref().filter(|b| b.actor.born == born) {
                     x.mask &= guard << (e.width - b.offset)
                 } else {
-                    x.parent = memo[&key(e.parent)];
+                    x.parent = memo[&e.parent];
                     x.mask &= &self[x.parent].bits << e.width
                 }
                 same &= x.parent == e.parent && x.mask == e.mask && !x.mask.is_zero();
@@ -107,9 +127,9 @@ impl Graph {
             } else {
                 self.merge(kept, self[id].boundary.clone())
             };
-            memo.insert(key(id), next);
+            memo.insert(id, next);
         }
-        memo[&key(root)]
+        memo[&root]
     }
     pub fn bits(&self, rows: &Rows) -> Bits {
         union(rows.values().map(|&i| self[i].bits.clone()))
@@ -122,6 +142,7 @@ impl Graph {
         parents: &Rows,
         q: &Query,
         memo: &mut Memo,
+        boundary_needed: bool,
     ) -> Result<Map<(Field, usize), Id>> {
         let mut incoming = Map::<_, Vec<Edge>>::new();
         for (&need, mask) in &q.left {
@@ -194,7 +215,11 @@ impl Graph {
                 }
                 for (bound, n, _, _) in pending {
                     let b = &self[n].bits & &**mask;
-                    let boundary = self.merge(vec![Edge::plain(n, b.clone(), 0)], Some(f.clone()));
+                    let boundary = if boundary_needed {
+                        self.merge(vec![Edge::plain(n, b.clone(), 0)], Some(f.clone()))
+                    } else {
+                        n
+                    };
                     incoming
                         .entry((bound, need))
                         .or_default()
@@ -319,6 +344,28 @@ impl Graph {
         xyz: Point,
         sights: &[Sight],
     ) -> Result<Rows> {
+        self.join_at(m, parents, ticks, xyz, sights, true)
+    }
+    // A forecast already includes the update and its left boundary. Bind
+    // the full simultaneous observation without adding a second cut.
+    pub fn bind_forecast(
+        &mut self,
+        m: &Model,
+        parents: &Rows,
+        xyz: Point,
+        sights: &[Sight],
+    ) -> Result<Rows> {
+        self.join_at(m, parents, &[], xyz, sights, false)
+    }
+    fn join_at(
+        &mut self,
+        m: &Model,
+        parents: &Rows,
+        ticks: &[Tick],
+        xyz: Point,
+        sights: &[Sight],
+        boundary: bool,
+    ) -> Result<Rows> {
         for t in ticks {
             t.validate(m.z)?
         }
@@ -331,7 +378,7 @@ impl Graph {
             sights,
         )?;
         let mut memo = Map::new();
-        let mut rows = self.anchors(m, parents, &query, &mut memo)?;
+        let mut rows = self.anchors(m, parents, &query, &mut memo, boundary)?;
         for (i, t) in ticks.iter().enumerate() {
             let mut incoming = Map::<_, Vec<Edge>>::new();
             for ((f, need), node) in rows {
@@ -374,6 +421,7 @@ impl Graph {
                 .into_iter()
                 .map(|(k, e)| (k, self.merge(e, None)))
                 .collect();
+            self.1.check(m.tape.cap())?;
             if rows.is_empty() {
                 return Ok(Rows::new());
             }

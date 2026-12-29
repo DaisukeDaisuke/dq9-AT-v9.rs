@@ -43,12 +43,24 @@ function send(data){
   busy(true,data.op==='analyze');
   $('status').textContent='処理中…';
   $('result').textContent='';
+  $('pair').hidden=true;$('counts').textContent='';
   worker.postMessage(data);
 }
 worker.onmessage=({data})=>{
   $('status').textContent=data.progress??data.status;
-  if(data.buffer) $('pair').getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data.buffer),512,192),0,0);
-  if(data.output) $('result').textContent=JSON.stringify(JSON.parse(data.output),null,2);
+  if(data.output){
+    const result=JSON.parse(data.output);
+    $('result').textContent=JSON.stringify(result,null,2);
+    const counts=(Array.isArray(result)?result:[result]).map(r=>r?.distinct_A??r?.at?.count??r?.count).filter(Number.isFinite);
+    if(counts.length)$('counts').textContent=`候補数：${counts.join(' → ')}`;
+    if(data.buffer){
+      const canvas=$('pair');canvas.hidden=false;
+      const ctx=canvas.getContext('2d');ctx.putImageData(new ImageData(new Uint8ClampedArray(data.buffer),512,192),0,0);
+      ctx.strokeStyle='#ffd486';ctx.fillStyle='#ffd486';ctx.lineWidth=2;
+      for(const hit of result.objects){const [x,y,w,h]=hit.xywh;ctx.strokeRect(256+x,y,w,h);ctx.fillText('#'+(hit.species??'?'),256+x,Math.max(10,y-2));}
+      $('counts').textContent=`${result.pts.toFixed(2)} 秒　${result.map_text?.title??''}　敵候補 ${result.objects.length} 体`+(result.at?.count!=null?`　AT ${result.at.count} 件`:'');
+    }
+  }
   if(data.error) $('result').textContent=data.error;
   if(data.log){const a=$('save');if(a.href) URL.revokeObjectURL(a.href);a.href=URL.createObjectURL(data.log);a.hidden=false;}
   if(!data.progress) busy(false);

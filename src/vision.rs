@@ -2,7 +2,11 @@
 //! a side-by-side pair of DS screens; video decoding stays with the browser.
 use super::*;
 use walk::Marker;
+mod cues;
 mod matcher;
+pub mod passage;
+mod prism;
+pub(crate) use prism::Spot;
 #[cfg(test)]
 mod tests;
 use matcher::{Bank, Hit};
@@ -187,6 +191,14 @@ impl Title {
     }
 }
 fn read(titles: &[Title], top: &Image, right: Option<[usize; 2]>) -> Value {
+    read_filtered(titles, top, right, &[])
+}
+fn read_filtered(
+    titles: &[Title],
+    top: &Image,
+    right: Option<[usize; 2]>,
+    targets: &[usize],
+) -> Value {
     let band: Vec<_> = top.data[..18 * 256]
         .iter()
         .map(|&p| gray(p) as f64)
@@ -202,6 +214,13 @@ fn read(titles: &[Title], top: &Image, right: Option<[usize; 2]>) -> Value {
             }
             row[x + 1] = (s, ss)
         }
+    }
+    if !targets.is_empty()
+        && !targets
+            .iter()
+            .any(|&i| titles[i].score(&band, &prefix, right).is_some())
+    {
+        return Value::Null;
     }
     let mut near: Vec<_> = titles
         .iter()
@@ -232,6 +251,9 @@ fn round(x: f64, f: f64) -> f64 {
 }
 // Multi-channel TM_CCOEFF_NORMED, with a separate mean per channel.
 fn register(image: &Image, t: &Image) -> (f64, usize, usize) {
+    register_except(image, t, None)
+}
+fn register_except(image: &Image, t: &Image, skip: Option<(usize, usize)>) -> (f64, usize, usize) {
     if image.w < t.w || image.h < t.h {
         return (-1., 0, 0);
     }
@@ -304,6 +326,9 @@ fn register(image: &Image, t: &Image) -> (f64, usize, usize) {
     let mut candidates = vec![];
     for y in 0..=image.h - t.h {
         for x in 0..=image.w - t.w {
+            if skip.is_some_and(|(u, v)| u.abs_diff(x) <= 4 && v.abs_diff(y) <= 4) {
+                continue;
+            }
             let a = y * stride + x;
             let b = a + t.h * stride;
             let [s0, s1, s2, ss] = [0, 1, 2, 3]

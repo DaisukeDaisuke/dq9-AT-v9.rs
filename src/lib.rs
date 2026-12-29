@@ -54,6 +54,7 @@ mod inverse;
 mod ledger;
 mod live;
 mod micro;
+mod passage;
 mod pin;
 mod projection;
 mod rom;
@@ -160,6 +161,7 @@ pub struct Engine {
     session: Option<micro::Session>,
     online: Option<live::Online>,
     vision: Option<vision::Vision>,
+    survey: Option<vision::passage::Survey>,
 }
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl Engine {
@@ -177,6 +179,7 @@ impl Engine {
             session: None,
             online: None,
             vision: None,
+            survey: None,
         })
     }
     pub fn frame(&mut self, pts: f64, rgba: &[u8]) -> std::result::Result<String, String> {
@@ -184,6 +187,19 @@ impl Engine {
             .as_mut()
             .ok_or("initialize vision first")?
             .frame(&self.rom, self.online.as_mut(), pts, rgba)
+            .map(|v| v.to_string())
+    }
+    pub fn scan(&mut self, pts: f64, rgba: &[u8]) -> std::result::Result<(), String> {
+        self.survey
+            .as_mut()
+            .ok_or("initialize survey first")?
+            .scan(pts, rgba)
+    }
+    pub fn passage_frame(&mut self, pts: f64, rgba: &[u8]) -> std::result::Result<String, String> {
+        self.survey
+            .as_mut()
+            .ok_or("initialize survey first")?
+            .frame(pts, rgba)
             .map(|v| v.to_string())
     }
     pub fn query(&mut self, request: &str) -> std::result::Result<String, String> {
@@ -201,6 +217,22 @@ impl Engine {
                 let info = vis.info();
                 self.vision = Some(vis);
                 Ok(info)
+            }
+            "passage_index" => vision::passage::index(&v),
+            "survey" => {
+                let survey = vision::passage::Survey::new(&self.rom, &v)?;
+                let info = survey.report()?;
+                self.survey = Some(survey);
+                Ok(info)
+            }
+            "scan_result" | "passage_start" | "passage_finish" | "passage_solve" => {
+                let survey = self.survey.as_mut().ok_or("initialize survey first")?;
+                match op {
+                    "scan_result" => survey.report(),
+                    "passage_start" => survey.start(&v),
+                    "passage_finish" => survey.finish(&v),
+                    _ => survey.solve(&self.rom, &v),
+                }
             }
             "pin_paths" => pin::infer(&self.rom, &v),
             "clock_cells" => Ok(json!(pin::clock_cells(

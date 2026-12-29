@@ -1,5 +1,7 @@
 /target/
 /pkg/
+/public/pkg/
+/public/examples/
 *.nds
 *.mp4
 *.mkv

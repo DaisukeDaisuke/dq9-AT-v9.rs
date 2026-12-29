@@ -170,6 +170,7 @@ impl Graph {
         for n in &mut ids {
             **n = remap[**n]
         }
+        self.1.release();
     }
 }
 impl Bits {

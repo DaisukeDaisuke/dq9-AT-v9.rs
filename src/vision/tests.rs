@@ -1,4 +1,45 @@
 use super::*;
+#[test]
+fn off_centre_touch_and_missing_sample() {
+    let mut im = Image::new(256, 192, [60, 60, 60]);
+    assert_eq!(cues::touch(&im, [128, 107], None), None);
+    for x in 133..182 {
+        for y in 107..110 {
+            im.data[y * 256 + x] = [250, 180, 30];
+        }
+    }
+    let mut shaft = vec![false; 256 * 192];
+    assert_eq!(cues::touch(&im, [128, 107], Some(&mut shaft)), Some(6434));
+    assert_eq!(shaft.into_iter().filter(|v| *v).count(), 147);
+    assert_eq!(cues::touch(&im, [90, 60], None), None);
+}
+#[test]
+fn signed_pin_and_two_equal_peaks() {
+    let mut image = Image::new(256, 224, [0; 3]);
+    for (i, p) in image.data.iter_mut().enumerate() {
+        let x = (i as u32).wrapping_mul(0x1234567);
+        *p = [130 + ((x ^ (x >> 13)) % 125) as u8; 3]
+    }
+    let m = Mini {
+        image,
+        scale: 4096,
+        origin: [128, 112],
+    };
+    let mut reader = cues::Reader::new(&m).unwrap();
+    let mut top = m.image.crop([0, 13, 256, 192]);
+    for x in [32, 190] {
+        for j in 0..10 {
+            for i in 0..10 {
+                if (2 * i - 9i32).pow(2) + (2 * j - 9i32).pow(2) < 36 {
+                    top.data[(70 + j as usize) * 256 + x + i as usize] = [0; 3]
+                }
+            }
+        }
+        let q = reader.cue(1, &top, None);
+        assert_eq!(q.scroll, Some([0, 13]));
+        assert_eq!(q.pin, if x == 32 { Some([-91, -24]) } else { None });
+    }
+}
 // Check the WASM acceleration against every shift, including partial blocks.
 #[test]
 fn bounded_registration_matches_exhaustive_ncc() {

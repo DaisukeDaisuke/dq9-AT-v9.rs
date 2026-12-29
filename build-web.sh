@@ -7,3 +7,7 @@ if [[ $(wasm-bindgen --version) != 'wasm-bindgen 0.2.131' ]]; then
 fi
 cargo build --frozen --lib --target wasm32-unknown-unknown --release
 wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/dq9_at.wasm
+# Only the static site is published. Never copy the repo or whole examples directory.
+install -d public/pkg public/examples
+install -m 0644 pkg/dq9_at.js pkg/dq9_at_bg.wasm public/pkg/
+install -m 0644 examples/{micro,conditional,shrine-loads,route-evidence,pickup-timer,clocked}.json public/examples/

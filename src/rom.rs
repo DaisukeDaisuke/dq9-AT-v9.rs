@@ -405,11 +405,15 @@ fn entries(fs: &Files) -> Result<Map<String, Player>> {
     let mut out = Map::new();
     script(file(fs, "data/map/looladata.bin")?, |op, a| {
         if op == 103 && a.int(4)? == 20005 {
-            out.insert("F05".into(), a.pose(6, 5)?);
+            ensure!(
+                out.insert("F05".into(), a.pose(6, 5)?).is_none(),
+                "ambiguous_zoom_destination"
+            );
         }
         Ok(())
     })?;
     for (src, dst) in [
+        ("M03", "F05"),
         ("F05", "F06"),
         ("F06", "D04"),
         ("D04", "D04M01"),
@@ -437,7 +441,11 @@ fn entries(fs: &Files) -> Result<Map<String, Player>> {
                     return Ok(());
                 };
                 ensure!(
-                    out.insert(dst.into(), a.pose(i, i + 3)?).is_none(),
+                    out.insert(
+                        if src == "M03" { "M03>F05" } else { dst }.into(),
+                        a.pose(i, i + 3)?
+                    )
+                    .is_none(),
                     "ambiguous warp"
                 );
                 Ok(())

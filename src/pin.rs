@@ -4,11 +4,12 @@ use field::{Pose, Tick};
 use std::collections::VecDeque;
 type Pin = [i64; 2];
 type Box3 = [[i64; 2]; 3];
-#[derive(Deserialize)]
-struct Cue {
-    f: i64,
-    pin: Option<Pin>,
-    angle: Option<i64>,
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct Cue {
+    pub f: i64,
+    pub pin: Option<Pin>,
+    pub scroll: Option<Pin>,
+    pub angle: Option<i64>,
 }
 #[derive(Clone, Copy)]
 struct State {
@@ -451,6 +452,57 @@ pub fn clock_cells(z: &Zone, inc: impl IntoIterator<Item = i64>) -> Result<Vec<[
         .map(|(&x, &y)| [x, y - 1])
         .collect())
 }
+fn entry(rom: &Rom, name: &str, kind: Option<&str>) -> Result<Player> {
+    let key = match (name, kind) {
+        ("F05", Some("walk")) => "M03>F05",
+        ("F05", Some("zoom")) | (_, None) => name,
+        ("F06" | "D04M02", Some("walk")) => name,
+        _ => return Err("unsupported entry".into()),
+    };
+    rom.entries
+        .get(key)
+        .copied()
+        .ok_or_else(|| "missing entry".into())
+}
+pub fn passage(
+    rom: &Rom,
+    name: &str,
+    kind: &str,
+    cues: &[Cue],
+    scale: i64,
+    z: &Zone,
+) -> Result<(Vec<Vec<Tick>>, Value)> {
+    let east = name == "F05";
+    let k = if east { "F05>F06" } else { "F06>D04" };
+    let exit = read!(atlas::data()["walk_edges"][k]["exit_box_q12"], Box3);
+    let search = Search {
+        cues: cues.to_vec(),
+        motion: &rom.motion,
+        scale,
+        exit: east.then_some(exit),
+        cadence: Map::new(),
+    };
+    let (paths, stats) = search.infer(
+        entry(rom, name, Some(kind))?,
+        &(-128..=128).step_by(32).collect::<Vec<_>>(),
+        8,
+        48,
+        0,
+    )?;
+    ensure!(!paths.is_empty(), "no_ranked_exit_path");
+    let mut lanes = vec![];
+    let mut proposals = vec![];
+    for p in paths {
+        let seq = search.ticks(&p, z, 1);
+        ensure!(
+            east || !seq.iter().any(|t| inside(t.pose.xyz, exit)),
+            "unexpected_west_exit"
+        );
+        proposals.push(json!({"start":p.start,"cost":p.score,"contact":p.contact,"bias":p.bias}));
+        lanes.push(seq);
+    }
+    Ok((lanes, json!({"stats":stats,"paths":proposals})))
+}
 pub fn infer(rom: &Rom, v: &Value) -> Result<Value> {
     let name = text(&v["map"])?;
     let zone = match name {
@@ -460,7 +512,7 @@ pub fn infer(rom: &Rom, v: &Value) -> Result<Value> {
         _ => return Err("unsupported map".into()),
     };
     let z = rom.zone(zone)?;
-    let p = *rom.entries.get(name).ok_or("missing entry")?;
+    let p = entry(rom, name, v["entry"].as_str())?;
     let scale = rom::maps::maps(rom)?[name].scale;
     let exit = if read!(v, "exit", bool, name == "F05") {
         ensure!(rom.sha1 == atlas::data()["rom_sha1"], "atlas mismatch");

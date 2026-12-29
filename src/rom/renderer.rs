@@ -576,7 +576,11 @@ fn raster(
     ensure!(image.iter().any(|p| p[3] != 0), "empty raster");
     Ok((bounds, image))
 }
-pub fn views(rom: &Rom, ids: &Set<usize>, mut add: impl FnMut(View)) -> Result<()> {
+fn models(
+    rom: &Rom,
+    ids: &Set<usize>,
+    mut visit: impl FnMut(usize, &str, &Files) -> Result<()>,
+) -> Result<()> {
     let nat = &rom.nat;
     let n = word(nat, 0)? & 4095;
     let pool = 4 + 20 * n;
@@ -599,9 +603,71 @@ pub fn views(rom: &Rom, ids: &Set<usize>, mut add: impl FnMut(View)) -> Result<(
         let outer = narc(files.get(&format!("{k}.mon")).ok_or("missing .mon")?)?;
         let data = unpack(file(&outer, &format!("{k}.cchr"))?, true)?;
         let inner = narc(&data)?;
-        let mdl = Model::new(file(&inner, &format!("{k}.nsbmd"))?)?;
+        visit(sid, &k, &inner)?;
+        found.insert(sid);
+    }
+    ensure!(found == *ids, "missing species");
+    Ok(())
+}
+// PRISM palettes.texels: count every opaque texel once, not once per material
+// or projected pose. The precision here is round-to-nearest, not raster truncation.
+pub fn colours(rom: &Rom, ids: &Set<usize>) -> Result<Map<usize, Vec<[u8; 3]>>> {
+    let mut out = Map::new();
+    models(rom, ids, |sid, k, inner| {
+        let b = file(inner, &format!("{k}.nsbmd"))?;
+        let tex = b
+            .windows(4)
+            .position(|s| s == b"TEX0")
+            .ok_or("missing texture section")?;
+        let palettes = dict(b, tex + word(b, tex + 52)?, 4)?;
+        let mut pixels = vec![];
+        for (name, p) in dict(b, tex + u16at(b, tex + 14)?, 8)? {
+            let suffix = format!(
+                "{}_pl",
+                name.get(name.len().saturating_sub(2)..)
+                    .ok_or("bad texture name")?
+            );
+            let mut matches = palettes.iter().filter(|(n, _)| n.ends_with(&suffix));
+            let (_, q) = matches.next().ok_or("missing texture palette")?;
+            ensure!(matches.next().is_none(), "ambiguous texture palette");
+            let pal = tex + word(b, tex + 56)? + 8 * u16at(b, *q)?;
+            let param = word(b, p)?;
+            let off = tex + word(b, tex + 20)? + 8 * (param & 65535);
+            let size = 64 << (((param >> 20) & 7) + ((param >> 23) & 7));
+            for i in 0..size {
+                let index = match (param >> 26) & 7 {
+                    3 => {
+                        let n = byte(b, off + i / 2)? >> (4 * (i % 2)) & 15;
+                        if n == 0 && param & (1 << 29) != 0 {
+                            continue;
+                        }
+                        n
+                    }
+                    1 => {
+                        let n = byte(b, off + i)?;
+                        if n >> 5 == 0 {
+                            continue;
+                        }
+                        n & 31
+                    }
+                    _ => return Err("unsupported PRISM texture".into()),
+                };
+                ensure!(index < 16, "invalid texture index");
+                let c = u16at(b, pal + 2 * index)?;
+                pixels.push([10, 5, 0].map(|j| (((c >> j & 31) * 255 + 15) / 31) as u8));
+            }
+        }
+        ensure!(!pixels.is_empty(), "empty PRISM palette");
+        out.insert(sid, pixels);
+        Ok(())
+    })?;
+    Ok(out)
+}
+pub fn views(rom: &Rom, ids: &Set<usize>, mut add: impl FnMut(View)) -> Result<()> {
+    models(rom, ids, |sid, k, inner| {
+        let mdl = Model::new(file(inner, &format!("{k}.nsbmd"))?)?;
         for motion in ["stand", "run", "appear"] {
-            let a = file(&inner, &format!("{motion}.nsbca"))?;
+            let a = file(inner, &format!("{motion}.nsbca"))?;
             let start = base(a, word(a, 16)?)?;
             let n = u16at(a, start + 4)?;
             for frame in Set::from([0, n / 3 / 2 * 2, 2 * n / 3 / 2 * 2]) {
@@ -623,8 +689,6 @@ pub fn views(rom: &Rom, ids: &Set<usize>, mut add: impl FnMut(View)) -> Result<(
                 }
             }
         }
-        found.insert(sid);
-    }
-    ensure!(found == *ids, "missing species");
-    Ok(())
+        Ok(())
+    })
 }

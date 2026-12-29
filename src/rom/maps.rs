@@ -1,7 +1,7 @@
 //! Read only the title bitmap stream and the four minimaps used by live.Route.
 use super::*;
 use crate::vision::{Image, Mini};
-fn obg(b: &[u8], hall: bool) -> Result<Image> {
+fn obg(b: &[u8], hall: bool, raw: bool) -> Result<Image> {
     let w = byte(b, 0)?;
     let h = byte(b, 1)?;
     let count = word(b, 4)?;
@@ -21,7 +21,7 @@ fn obg(b: &[u8], hall: bool) -> Result<Image> {
                     let k = c >> j & 31;
                     ((k << 3) | (k >> 2)) as u8
                 });
-                if color[1] != 0 {
+                if raw || color[1] != 0 {
                     out.data[(dy + i / w * 8 + y) * out.w + dx + i % w * 8 + x] = color
                 }
             }
@@ -30,6 +30,10 @@ fn obg(b: &[u8], hall: bool) -> Result<Image> {
     Ok(out)
 }
 pub fn maps(rom: &Rom) -> Result<Map<String, Mini>> {
+    layers(rom, false)
+}
+// PinReader uses the original outdoor image, not live.Route's replacement background.
+pub fn layers(rom: &Rom, raw: bool) -> Result<Map<String, Mini>> {
     let files = gp2(&rom.minimap)?;
     let mut maps = Map::new();
     for name in ["F05", "F06", "D04M01", "D04M02"] {
@@ -61,6 +65,7 @@ pub fn maps(rom: &Rom) -> Result<Map<String, Mini>> {
                 .get(&format!("{key}.obg"))
                 .ok_or("missing map pixels")?,
             name == "D04M02",
+            raw,
         )?;
         ensure!(scale > 0, "invalid minimap scale");
         maps.insert(
@@ -77,6 +82,9 @@ pub fn maps(rom: &Rom) -> Result<Map<String, Mini>> {
 // The glyph indices and title bytes are both CP932. Compare two-byte codes
 // directly. The catalog supplies the Unicode display label only.
 pub fn titles(rom: &Rom) -> Result<Vec<crate::vision::Title>> {
+    Ok(catalog(rom)?.0)
+}
+pub fn catalog(rom: &Rom) -> Result<(Vec<crate::vision::Title>, crate::vision::Title)> {
     let font = gp2(&rom.font)?;
     let b = font.get("f10.mes").ok_or("missing JPN font")?;
     ensure!(
@@ -133,5 +141,12 @@ pub fn titles(rom: &Rom) -> Result<Vec<crate::vision::Title>> {
         out[i].keys.push(a.key(4)?);
         Ok(())
     })?;
-    Ok(out)
+    let mut prompt = vec![0.; 400];
+    for (i, k) in [0xc782, 0xb182, 0xd682, 0x4881].iter().enumerate() {
+        let g = glyphs.get(k).ok_or("missing Zoom prompt glyph")?;
+        for j in 0..100 {
+            prompt[j / 10 * 40 + i * 10 + j % 10] = ((g[j / 8] >> (j % 8)) & 1) as f64;
+        }
+    }
+    Ok((out, crate::vision::Title::new("どこへ？", 40, prompt)))
 }
