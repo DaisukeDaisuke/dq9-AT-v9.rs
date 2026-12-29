@@ -2,7 +2,7 @@
 use super::*;
 use field::*;
 use slide::*;
-mod hall;
+pub(crate) mod hall;
 type Lanes = Map<String, Rows>;
 #[derive(Deserialize)]
 struct Observation {

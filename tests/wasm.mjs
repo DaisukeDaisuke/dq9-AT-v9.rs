@@ -42,6 +42,9 @@ assert.equal(hall.tracked.failed_stage,'label');
 assert.equal(hall.tracked.failed_at,26);
 assert.equal(hall.label_probe.status,'SUPPORTED');
 assert.deepEqual(hall.label_probe.cuts.map(c=>c.f),[20,23,26,240,243,246,249]);
+for(const invalid of [{samples:{20:[{foot:[1e30,0],species:1}]}},{windows:{1:[9,8]}},{checkpoints:[-1]}]){
+  assert.throws(()=>run({op:'hall_tracks',ticks:{0:seq},samples,checkpoints:[26,249],...invalid}));
+}
 assert.equal(run({op:'decision'}).distinct_A,39); // offline probe never mutates a live cut
 console.log('OK: Wasm micro slide, feedback, witness, atlas and hall diagnostic');
 if (rom) {
@@ -64,5 +67,22 @@ if (rom) {
   assert.equal(bank.views,2304);assert.equal(bank.titles,208);
   assert.equal(JSON.parse(engine.frame(0,new Uint8Array(512*192*4))).map,'dark');
   console.log('OK: Wasm JPN ROM, conditional, route floor, pickup, clocked and ROM bank');
+  for(const invalid of [{beam:1000000},{cues:[{f:0,pin:[1e17,0]}]}]){
+    assert.throws(()=>run({op:'pin_paths',map:'F06',cues:[{f:0,pin:null}],...invalid}));
+  }
+  run({op:'survey',video:'unknown.mp4'});
+  const blank=new Uint8Array(512*192*4);
+  run({op:'passage_start',start:0});
+  engine.passage_frame(0,blank);
+  engine.passage_frame(2/30,blank);
+  assert.equal(run({op:'passage_solve',continue_hall:true}).reason,'capture_cadence');
+  assert.throws(()=>run({op:'hall_solve',current:[1]}));
+  run({op:'passage_start',start:5});
+  assert.equal(JSON.parse(engine.passage_frame(5,blank)).f,0);
+  const missing=run({op:'passage_solve',continue_hall:true});
+  assert.equal(missing.reason,'no_west_map_match');
+  assert(!missing.continue_hall);
+  assert.equal(missing.seed,null);
+  console.log('OK: missing picture and fresh passage without a west history');
 }
 engine.free();

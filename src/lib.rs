@@ -199,7 +199,7 @@ impl Engine {
         self.survey
             .as_mut()
             .ok_or("initialize survey first")?
-            .frame(pts, rgba)
+            .frame(&self.rom, pts, rgba)
             .map(|v| v.to_string())
     }
     pub fn query(&mut self, request: &str) -> std::result::Result<String, String> {
@@ -225,12 +225,13 @@ impl Engine {
                 self.survey = Some(survey);
                 Ok(info)
             }
-            "scan_result" | "passage_start" | "passage_finish" | "passage_solve" => {
+            "scan_result" | "passage_start" | "passage_finish" | "passage_solve" | "hall_solve" => {
                 let survey = self.survey.as_mut().ok_or("initialize survey first")?;
                 match op {
                     "scan_result" => survey.report(),
                     "passage_start" => survey.start(&v),
                     "passage_finish" => survey.finish(&v),
+                    "hall_solve" => survey.hall_solve(&self.rom),
                     _ => survey.solve(&self.rom, &v),
                 }
             }

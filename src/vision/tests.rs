@@ -86,4 +86,101 @@ fn bounded_registration_matches_exhaustive_ncc() {
         assert_eq!((actual.1, actual.2), (best.1, best.2));
         assert!((actual.0 - best.0).abs() < 1e-10);
     }
+    let mut map = Image::new(80, 80, [0; 3]);
+    for p in &mut map.data {
+        *p = [random(), random(), random()]
+    }
+    let tile = map.crop([8, 12, 64, 64]);
+    assert_eq!(
+        register_above(&map, &tile, None, 0.53),
+        register(&map, &tile)
+    );
+    let mut noise = tile;
+    for p in &mut noise.data {
+        *p = [random(), random(), random()]
+    }
+    assert!(register_above(&map, &noise, None, 0.53).0 <= 0.53);
+    assert!(register(&map, &noise).0 <= 0.53);
+}
+
+// Optional native timing split on newly decoded pictures. Never reads a
+// recognition report, position, route ledger or AT result as a fixture.
+#[test]
+#[ignore = "set DQ9_ROM and DQ9_MOVIE to profile a local recording"]
+fn hall_timing() {
+    use std::{
+        env, fs,
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let Ok(movie) = env::var("DQ9_MOVIE") else {
+        return;
+    };
+    let rom = Rom::load(&fs::read(env::var("DQ9_ROM").unwrap()).unwrap()).unwrap();
+    let maps = rom::maps::maps(&rom).unwrap();
+    let ids = rom
+        .zone(7402)
+        .unwrap()
+        .groups
+        .iter()
+        .flat_map(|g| g.entries.iter().filter(|x| x.1 > 0).map(|x| x.0))
+        .collect();
+    let bank = Bank::new(&rom, &ids, 0.65).unwrap();
+    let start = env::var("DQ9_START").unwrap_or("5378".into());
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            &start,
+            "-i",
+            &movie,
+            "-t",
+            "1",
+            "-an",
+            "-vf",
+            "crop=iw:iw*3/8:0:0,scale=512:192:flags=area,fps=30",
+            "-pix_fmt",
+            "bgr24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut elapsed = [Duration::ZERO; 3];
+    for (i, b) in output
+        .stdout
+        .as_chunks::<{ 512 * 192 * 3 }>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let image = Image {
+            w: 512,
+            h: 192,
+            data: b.as_chunks::<3>().0.to_vec(),
+        };
+        let top = image.crop([0, 0, 256, 192]);
+        let bot = image.crop([256, 0, 256, 192]);
+        if i % 3 == 0 {
+            let t = Instant::now();
+            let a = register_above(&top, &maps["D04M01"].image, None, 0.53);
+            elapsed[0] += t.elapsed();
+            let t = Instant::now();
+            let b = register_above(
+                &maps["D04M02"].image,
+                &top.crop([16, 18, 224, 152]),
+                None,
+                0.53,
+            );
+            elapsed[1] += t.elapsed();
+            std::hint::black_box((a, b));
+        }
+        let t = Instant::now();
+        std::hint::black_box(bank.locate(&bot, &ids));
+        elapsed[2] += t.elapsed();
+    }
+    eprintln!("1 second: room 1, room 2, monsters: {elapsed:?}");
 }

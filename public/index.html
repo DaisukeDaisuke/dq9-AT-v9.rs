@@ -1,19 +1,19 @@
 <!doctype html>
 <html lang="ja">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DQ9 AT | ベクセリア通過解析</title>
+<title>DQ9 AT | ベクセリアからふういんのほこらへ</title>
 <style>
-:root{color-scheme:dark;--mint:#80f2cf;--gold:#ffd486;--line:#314353;--dim:#b2c8d8;font:16px/1.6 system-ui,sans-serif;background:#0d151e;color:#f5faff}
-*{box-sizing:border-box}body{max-width:76rem;margin:auto;padding:2rem 1rem}h1,h2,h3,p{margin:0}h1{font-size:1.5rem}h2{font-size:1.12rem}small,.dim,summary{color:var(--dim)}a{color:var(--mint)}
-header,.bar,.controls,.legend{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}header,.bar{justify-content:space-between}header{margin-bottom:1.2rem}header strong{color:var(--mint);margin-right:.8rem}
-main{display:grid;grid-template-columns:minmax(17rem,1fr) minmax(0,2.35fr);gap:1rem;align-items:start}section,article{border:1px solid var(--line);border-radius:.85rem;background:#15212e;padding:1.2rem;min-width:0}
-label{display:block;color:var(--dim);font-size:.9rem;margin:1rem 0 .6rem}input,button,select{font:inherit;border:1px solid #405872;border-radius:.45rem;background:#0c1620;padding:.55rem .7rem;max-width:100%}label input{display:block;width:100%;margin-top:.35rem;color:#fff}input::file-selector-button{padding:.25rem .6rem;margin-right:.6rem}
-button,summary,select{cursor:pointer}button{background:#25394d;font-weight:650;color:#edf6ff}button:hover:not(:disabled){border-color:var(--mint)}button:disabled{opacity:.48;cursor:default}#process{background:var(--mint);color:#092d24;width:100%}#cancel{color:#ffbda0}hr{border:0;border-top:1px solid var(--line);margin:1.15rem 0}.controls{margin-top:.7rem}.controls button{flex:1;white-space:nowrap}
-#progress,#reading,#verdict,#frameTime,#history{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}#progress{color:var(--mint)}#stage{margin:.8rem 0;background:#080f16;aspect-ratio:8/3;display:grid;place-items:center;border-radius:.45rem;overflow:hidden}canvas{display:block;width:100%;height:auto}#reading{margin:.45rem 0;color:var(--dim);min-height:1.6em}.legend{font-size:.9rem;justify-content:space-between}.legend span:first-child{color:var(--mint)}.legend span:last-child{color:var(--gold)}
-#scrub{width:100%;accent-color:var(--mint);padding:0}#results{margin-top:1rem}#verdict{display:block;margin-top:.7rem;white-space:pre-line;color:var(--mint);font-size:1.08rem}#diagnostic{margin-top:.8rem}#history{display:flex;gap:.4rem;flex-wrap:wrap;margin:.7rem 0}#history span{border:1px solid var(--line);border-radius:.4rem;padding:.25rem .55rem}#chart{margin:.5rem 0}#trail{margin:1rem 0 0;padding-left:1.5rem}#trail li{padding:.2rem 0}#trail li::marker{color:var(--mint)}#download{font-size:.93rem}#choice{max-width:100%;margin:.6rem 0} [hidden]{display:none!important}
-@media(max-width:780px){body{padding:.7rem}main{grid-template-columns:1fr}section,article{padding:.85rem}#stage{font-size:.86rem}h1{font-size:1.15rem}}
+:root{color-scheme:light;--teal:#006b5d;--gold:#8e5506;--line:#d7e0e4;--dim:#536575;font:16px/1.6 system-ui,sans-serif;background:#f5f8fa;color:#162f40;font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}body{max-width:76rem;margin:auto;padding:1.8rem 1rem 4rem}h1,h2,h3,p{margin:0}h1{font-size:1.4rem}h2{font-size:1.12rem}h3{font-size:1rem}small,.dim,summary,label{color:var(--dim)}a{color:var(--teal);text-underline-offset:.18em}
+header,.bar,.controls,.legend{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}header,.bar{justify-content:space-between}header{margin-bottom:1.2rem}header strong{color:var(--teal);margin-right:.8rem}
+main{display:grid;grid-template-columns:minmax(17rem,1fr) minmax(0,2.35fr);gap:1rem;align-items:start}section,article{border:1px solid var(--line);border-radius:.85rem;background:white;padding:1.2rem;min-width:0;box-shadow:0 2px 4px #26425406}article{margin-top:1rem}
+label{display:block;font-size:.9rem;margin:1rem 0 .6rem}input,button,select{font:inherit;color:inherit;border:1px solid #b7c8d0;border-radius:.45rem;background:#fff;padding:.55rem .7rem;max-width:100%}label input{display:block;width:100%;margin-top:.35rem;color:#173042}input::file-selector-button{color:#25485b;background:#eef4f6;border:0;border-radius:.3rem;padding:.35rem .65rem;margin-right:.6rem}
+button,summary,select{cursor:pointer}button{background:#f6fafb;font-weight:650}button:hover:not(:disabled){border-color:var(--teal)}button:disabled{opacity:.55;cursor:default}:focus-visible{outline:3px solid #4e9dc6;outline-offset:3px}#process{background:var(--teal);color:white;width:100%}#cancel{color:#9a413a}hr{border:0;border-top:1px solid var(--line);margin:1.15rem 0}.controls{margin-top:.7rem}.controls button{flex:1;white-space:nowrap}
+output,#history,#trend,#reading,#frameTime{overflow-wrap:anywhere}#progress{color:var(--teal)}#stage{margin:.8rem 0;background:#f1f5f7;aspect-ratio:8/3;display:grid;place-items:center;border-radius:.45rem;overflow:hidden}canvas{display:block;width:100%;height:auto}#reading{margin:.45rem 0;color:var(--dim);min-height:1.6em}.legend{font-size:.9rem;justify-content:space-between}.legend span:first-child{color:var(--teal)}.legend span:last-child{color:var(--gold)}
+input[type=range]{width:100%;accent-color:var(--teal);padding:0}#verdict,#hallVerdict{display:block;margin-top:.65rem;white-space:pre-line;color:var(--teal);font-size:1.08rem;font-weight:600}#diagnostic{margin-top:.8rem}#history{display:flex;gap:.4rem;flex-wrap:wrap;margin:.7rem 0}#history span{background:#f1f5f7;border-radius:.4rem;padding:.25rem .55rem;font-size:.88rem}#chart{margin:.5rem 0}#trail{margin:1rem 0 0;padding-left:1.5rem}#trail li{padding:.2rem 0}#trail li::marker{color:var(--teal)}#download{font-size:.93rem}#choice{display:block;margin:.6rem 0}#hall{border-top:3px solid var(--teal)}#hallNote{color:var(--gold);font-weight:600}#hallDelta{margin-top:.6rem}#signals{display:flex;gap:.65rem;flex-wrap:wrap}#signals figure{margin:.4rem 0;padding:.4rem .7rem;border:1px solid var(--line);border-radius:.5rem}#signals canvas{width:13rem}#signals figcaption{font-size:.88rem;color:var(--dim)}#hallSteps{display:flex;flex-wrap:wrap;gap:.45rem;margin:.75rem 0}#hallSteps button{font-size:.9rem}#hallSteps button[data-conflict]{border-color:#ad5347;color:#8a3429;background:#fff7f4}#hallAt{font-size:.9rem;overflow-wrap:anywhere}#hallAt summary{cursor:pointer}#hallPlot{margin:.75rem 0} [hidden]{display:none!important}
+@media(max-width:780px){body{padding:.7rem}main{grid-template-columns:1fr}section,article{padding:.85rem}#stage{font-size:.86rem}h1{font-size:1.15rem}header strong{display:block}.legend{font-size:.8rem}}
 </style>
-<header><h1><strong>DQ9 AT</strong>東ベクセリア → 西ベクセリア</h1><small>録画と ROM は端末内で処理</small></header>
+<header><h1><strong>DQ9 AT</strong>ベクセリア → ふういんのほこら</h1><small>録画と ROM は端末内で処理</small></header>
 <main>
 <section>
 <h2>プレイを選ぶ</h2>
@@ -24,7 +24,7 @@ button,summary,select{cursor:pointer}button{background:#25394d;font-weight:650;c
 <label>録画ファイル<input id="movie" type="file" accept="video/mp4,.mp4,.m4v,.mov"></label>
 <button id="process">録画を解析</button>
 <hr>
-<h2>ライブで調べる</h2><small>町を出る前、またはルーラの行き先を選ぶ前に開始してください。</small>
+<h2>ライブで調べる</h2><small>町を出る前、またはルーラの行き先を選ぶ前に開始し、広間を出るまで映してください。</small>
 <div class="controls"><button id="share">画面共有</button><button id="camera">カメラ</button></div>
 </section>
 <div>
@@ -36,11 +36,18 @@ button,summary,select{cursor:pointer}button{background:#25394d;font-weight:650;c
 <div id="review" hidden><label for="scrub">敵が見えた場面を振り返る</label><input type="range" id="scrub" min="0" max="0" value="0"></div>
 </section>
 <article id="results">
-<div class="bar"><h2>西の進入から18秒後の AT 候補</h2><a id="download" download="passages.jsonl" hidden>観測記録を保存</a></div>
+<div class="bar"><h2>西ベクセリア進入から18秒後</h2><a id="download" download="passages.jsonl" hidden>観測記録を保存</a></div>
 <small>東の進入 AT を 0〜59,999 とした場合</small>
 <select id="choice" aria-label="通過区間" hidden></select>
 <output id="verdict" aria-live="polite"></output>
 <div id="diagnostic" hidden><div id="history"></div><canvas id="chart" width="900" height="210" aria-label="東と西の観測ごとの候補数の推移"></canvas><p id="trend"></p><ol id="trail"></ol></div>
+</article>
+<article id="hall" hidden>
+<div class="bar"><h2>広間での AT 候補</h2><select id="hallMode" aria-label="広間の観測を選ぶ"></select></div>
+<p id="hallNote"></p><p id="hallEntry"></p><output id="hallVerdict" aria-live="polite"></output>
+<details id="hallAt"><summary>候補をすべて見る</summary><p></p></details>
+<canvas id="hallPlot" width="900" height="210" aria-label="広間の観測ごとの候補数と種族を照合した場面"></canvas>
+<p id="hallDelta"></p><p id="hallCompare"></p><div id="hallSteps"></div><p id="hallPulse" class="dim"></p><div id="signals"></div>
 </article>
 </div></main>
 <script type="module" src="web/automatic.js"></script></html>

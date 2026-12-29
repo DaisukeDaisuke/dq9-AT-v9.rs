@@ -189,6 +189,58 @@ fn retain(
     rows.retain(|_, r| !r.is_empty());
     Ok(())
 }
+#[test]
+fn hall_filters_joint_west_and_east_histories() {
+    // v6 test_route_chain: two ways to reach west 10, only one clock
+    // survives the image. Neither a marginal nor the lane ID suffices.
+    let mut g = Graph::default();
+    let tape = Tape::new(1, 64).unwrap();
+    let one = |a| window([a, a]).unwrap();
+    let lane = |n| Rows::from([(Field::default(), n)]);
+    let east = Lanes::from([(0, lane(g.root(one(5)))), (1, lane(g.root(one(7))))]);
+    let west = handoff(&mut g, &tape, east, &[2], "F05").unwrap();
+    let segment = |g: &mut Graph, root, clock, width, a| {
+        let boundary = g.merge(
+            vec![Edge::plain(root, one(a), 0)],
+            Some(Field {
+                clock,
+                ..Default::default()
+            }),
+        );
+        Edge::plain(boundary, one(a + width), width)
+    };
+    let a = segment(&mut g, west, 1, 3, 7);
+    let b = segment(&mut g, west, 2, 1, 9);
+    let c = segment(&mut g, west, 1, 2, 9);
+    let mut rows = Lanes::from([
+        (0, lane(g.merge(vec![a, b], None))),
+        (1, lane(g.merge(vec![c], None))),
+    ]);
+    assert_eq!(project(&g, &rows).unwrap()["F05"]["values"], json!([5, 7]));
+    retain(
+        &mut g,
+        &mut rows,
+        2,
+        |l, _, s, _| Ok(l == 2 || s.clock == 1),
+    )
+    .unwrap();
+    for (i, r) in &mut rows {
+        for id in r.values_mut() {
+            let e = segment(&mut g, *id, 3, 4, 10 + *i);
+            *id = g.merge(vec![e], None);
+        }
+    }
+    let hall = handoff(&mut g, &tape, rows, &[27, 31], "F06").unwrap();
+    let e = segment(&mut g, hall, 4, 8, 45);
+    let end = g.merge(vec![e], None);
+    assert_eq!(g[end].bits.numbers(), [53]);
+    let result = project(&g, &Lanes::from([(2, lane(end))])).unwrap();
+    for (k, v) in [("F05", 5), ("west_cut", 10), ("F06", 14)] {
+        assert_eq!(result[k]["values"], json!([v]));
+        assert_eq!(result[k]["lanes"], json!([0]));
+    }
+    assert_eq!(result["F06"]["widths"], json!([31]));
+}
 fn schedule(
     splits: &[Split],
     probes: &Map<Key, Probe>,

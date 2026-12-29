@@ -118,7 +118,7 @@ fn blocks(cues: &[Cue]) -> Vec<(usize, usize, bool, bool)> {
     out
 }
 #[derive(Clone)]
-struct Path {
+pub(crate) struct Path {
     start: i64,
     bias: i64,
     score: f64,
@@ -211,8 +211,20 @@ impl Search<'_> {
                 && width <= beam
                 && !cues.is_empty()
                 && !biases.is_empty()
-                && cues.windows(2).all(|w| w[0].f + 1 == w[1].f),
+                && cues
+                    .windows(2)
+                    .all(|w| w[0].f.checked_add(1) == Some(w[1].f)),
             "invalid pin samples or beam"
+        );
+        // Public pin_paths requests can supply arbitrary integers. Keep
+        // products for inverse pixel bounds and angle differences in i64.
+        ensure!(
+            cues.iter().all(|c| c.f.unsigned_abs() < 1 << 53
+                && c.angle.is_none_or(|a| i32::try_from(a).is_ok())
+                && c.pin
+                    .is_none_or(|p| p.iter().all(|v| i32::try_from(*v).is_ok())))
+                && biases.iter().all(|a| i32::try_from(*a).is_ok()),
+            "invalid pin coordinate, frame or angle"
         );
         let origin = State::entrance(p);
         let ray = cues
@@ -225,6 +237,7 @@ impl Search<'_> {
         );
         let mut frontier = vec![];
         let mut done = vec![];
+        let mut completed_bytes = 0;
         let (mut expanded, mut pruned) = (0, 0);
         for (first, end, touch, defer) in blocks(cues) {
             let mut candidates = vec![];
@@ -249,6 +262,7 @@ impl Search<'_> {
                     contact: None,
                 })
             }
+            let mut candidate_bytes = 0;
             for parent in frontier {
                 let i = first.max((parent.start - cues[0].f) as usize);
                 let choices: Vec<_> = if touch {
@@ -275,17 +289,27 @@ impl Search<'_> {
                 for (b, key) in choices {
                     let child = self.extend(&parent, i, end, b, key);
                     expanded += 1;
+                    let bytes = child.poses.capacity() * size_of::<State>()
+                        + child.commands.capacity() * size_of::<Option<i64>>();
                     if let Some(f) = child.contact {
                         if !cues
                             .iter()
                             .skip((f - cues[0].f) as usize + 9)
                             .any(|c| c.pin.is_some())
                         {
+                            completed_bytes += bytes;
                             done.push(child)
                         }
                     } else {
+                        candidate_bytes += bytes;
                         candidates.push(child)
                     }
+                    // Deferred pad hypotheses are not pruned at this block.
+                    // Reject over-budget input rather than silently truncating it.
+                    ensure!(
+                        completed_bytes + candidate_bytes <= 256 * 1024 * 1024,
+                        "pin_search_budget"
+                    );
                 }
             }
             let n = candidates.len();
@@ -464,6 +488,11 @@ fn entry(rom: &Rom, name: &str, kind: Option<&str>) -> Result<Player> {
         .copied()
         .ok_or_else(|| "missing entry".into())
 }
+pub struct Passage {
+    pub lanes: Vec<Vec<Tick>>,
+    pub paths: Vec<Path>,
+    pub report: Value,
+}
 pub fn passage(
     rom: &Rom,
     name: &str,
@@ -471,7 +500,7 @@ pub fn passage(
     cues: &[Cue],
     scale: i64,
     z: &Zone,
-) -> Result<(Vec<Vec<Tick>>, Value)> {
+) -> Result<Passage> {
     let east = name == "F05";
     let k = if east { "F05>F06" } else { "F06>D04" };
     let exit = read!(atlas::data()["walk_edges"][k]["exit_box_q12"], Box3);
@@ -492,8 +521,8 @@ pub fn passage(
     ensure!(!paths.is_empty(), "no_ranked_exit_path");
     let mut lanes = vec![];
     let mut proposals = vec![];
-    for p in paths {
-        let seq = search.ticks(&p, z, 1);
+    for p in &paths {
+        let seq = search.ticks(p, z, 1);
         ensure!(
             east || !seq.iter().any(|t| inside(t.pose.xyz, exit)),
             "unexpected_west_exit"
@@ -501,7 +530,93 @@ pub fn passage(
         proposals.push(json!({"start":p.start,"cost":p.score,"contact":p.contact,"bias":p.bias}));
         lanes.push(seq);
     }
-    Ok((lanes, json!({"stats":stats,"paths":proposals})))
+    Ok(Passage {
+        lanes,
+        paths,
+        report: json!({"stats":stats,"paths":proposals}),
+    })
+}
+// pin_hall.tail: use the latched command and velocity of this exact west lane.
+// The contact frame still generates; only old actors move during the fade.
+pub fn west_tail(
+    rom: &Rom,
+    z: &Zone,
+    path: &Path,
+    cues: &[Cue],
+    scale: i64,
+) -> Result<(Vec<Tick>, i64, i64)> {
+    let cut = cues.first().ok_or("unexpected_west_cut")?;
+    ensure!(
+        path.start + path.commands.len() as i64 - 1 == cut.f,
+        "disconnected pin lane"
+    );
+    let angle = cut.angle.ok_or("unexpected_west_cut")?;
+    let cmd = path
+        .commands
+        .last()
+        .copied()
+        .flatten()
+        .ok_or("missing_exit_lane")?;
+    let bias = (cmd - angle + TAU / 2).rem_euclid(TAU) - TAU / 2;
+    ensure!(bias.abs() <= 128, "missing_exit_lane");
+    let exit = read!(atlas::data()["walk_edges"]["F06>D04"]["exit_box_q12"], Box3);
+    let mut p = *path.poses.last().unwrap();
+    let mut tail = Path {
+        start: cut.f + 1,
+        bias,
+        score: 0.,
+        poses: vec![p],
+        commands: vec![],
+        contact: None,
+    };
+    let mut error = None;
+    for c in &cues[1..] {
+        ensure!(c.f == cut.f + tail.poses.len() as i64, "missing_sample");
+        let command = c.angle.map_or(rom.motion.dpad[0], |a| a + bias);
+        p = p.advance(Some(command), &rom.motion, 2, 393);
+        if let Some(pin) = c.pin {
+            for i in 0..2 {
+                let d = (mul(p.player.p[i * 2], scale) / Q - pin[i]).abs();
+                error = Some(error.unwrap_or(0).max(d));
+            }
+        }
+        if inside(p.player.p, exit) {
+            ensure!(c.f + 8 <= cues.last().unwrap().f, "west_tail_incomplete");
+            ensure!(error.is_some_and(|e| e <= 3), "west_pin_mismatch");
+            p.running = false;
+            tail.contact = Some(c.f);
+            tail.poses.push(p);
+            let search = Search {
+                motion: &rom.motion,
+                cues: vec![],
+                scale,
+                exit: None,
+                cadence: Map::new(),
+            };
+            let mut ticks = search.ticks(&tail, z, 1);
+            let prev = ticks[0].before.as_mut().unwrap();
+            prev.home = z.node_at(prev.xyz);
+            return Ok((ticks, c.f, error.unwrap()));
+        }
+        tail.poses.push(p);
+    }
+    Err("west_tail_incomplete".into())
+}
+pub fn hall(rom: &Rom, z: &Zone, cues: Vec<Cue>, scale: i64) -> Result<Vec<Vec<Tick>>> {
+    ensure!(
+        cues.iter().filter(|c| c.pin.is_some()).count() >= 3,
+        "missing_hall_pins"
+    );
+    let search = Search {
+        cues,
+        motion: &rom.motion,
+        scale,
+        exit: None,
+        cadence: Map::new(),
+    };
+    let (paths, _) = search.infer(entry(rom, "D04M02", Some("walk"))?, &[0], 8, 48, 6)?;
+    ensure!(!paths.is_empty(), "no_hall_trajectory");
+    Ok(paths.iter().map(|p| search.ticks(p, z, 1)).collect())
 }
 pub fn infer(rom: &Rom, v: &Value) -> Result<Value> {
     let name = text(&v["map"])?;
@@ -536,11 +651,16 @@ pub fn infer(rom: &Rom, v: &Value) -> Result<Value> {
         cadence,
     };
     let biases = read!(v, "biases", Vec<i64>, (-128..=128).step_by(32).collect());
+    let beam = read!(v, "beam", usize, 64);
+    ensure!(
+        search.cues.len() <= 3600 && beam <= 1024 && biases.len() <= 256,
+        "pin_search_budget"
+    );
     let (paths, stats) = search.infer(
         p,
         &biases,
         read!(v, "width", usize, 12),
-        read!(v, "beam", usize, 64),
+        beam,
         read!(v, "pad_preview", usize, 0),
     )?;
     let mut out = vec![];

@@ -6,6 +6,7 @@ mod cues;
 mod matcher;
 pub mod passage;
 mod prism;
+pub(crate) mod pulse;
 pub(crate) use prism::Spot;
 #[cfg(test)]
 mod tests;
@@ -254,6 +255,17 @@ fn register(image: &Image, t: &Image) -> (f64, usize, usize) {
     register_except(image, t, None)
 }
 fn register_except(image: &Image, t: &Image, skip: Option<(usize, usize)>) -> (f64, usize, usize) {
+    register_above(image, t, skip, -1.)
+}
+// In the two equal-title rooms a rejected score is not consumed. In
+// particular, there is no need to find the best *losing* M01 shift on
+// every M02 frame. Keep the original bound, score and tie break.
+fn register_above(
+    image: &Image,
+    t: &Image,
+    skip: Option<(usize, usize)>,
+    floor: f64,
+) -> (f64, usize, usize) {
     if image.w < t.w || image.h < t.h {
         return (-1., 0, 0);
     }
@@ -293,11 +305,61 @@ fn register_except(image: &Image, t: &Image, skip: Option<(usize, usize)>) -> (f
     // correlation using disjoint tile means and Cauchy-Schwarz on each
     // zero-mean residual. Only discard shifts that cannot win; never round
     // a position to a tile or replace the pixel-level objective.
+    // On the two room maps, refine the same bound with 8x8 tiles. A
+    // partial sum of squared differences between the normalized tile
+    // means and residual lengths is <= 2-2*NCC. Never use the bound as
+    // the score. Compute each overlapping image tile once per picture.
+    let refine = floor > 0. && t.w.is_multiple_of(8) && t.h.is_multiple_of(8);
+    let mut tiles = vec![];
+    let mut reference = vec![];
+    if refine {
+        tiles.resize(sums.len(), [0.; 4]);
+        for y in 0..=image.h - 8 {
+            for x in 0..=image.w - 8 {
+                let a = y * stride + x;
+                let b = a + 8 * stride;
+                let [u, v, w, sq] = [0, 1, 2, 3]
+                    .map(|i| (sums[b + 8][i] - sums[b][i] - sums[a + 8][i] + sums[a][i]) as f64);
+                tiles[a] = [
+                    u / 8.,
+                    v / 8.,
+                    w / 8.,
+                    (sq - (u * u + v * v + w * w) / 64.).max(0.).sqrt(),
+                ];
+            }
+        }
+        for y in (0..t.h).step_by(8) {
+            for x in (0..t.w).step_by(8) {
+                let mut s = [0.; 3];
+                let mut sq = 0.;
+                for j in y..y + 8 {
+                    for i in x..x + 8 {
+                        for (k, c) in t.at(i, j).into_iter().enumerate() {
+                            s[k] += c as f64;
+                            sq += (c as f64).powi(2);
+                        }
+                    }
+                }
+                let rem = (sq - s.iter().map(|x| x * x).sum::<f64>() / 64.)
+                    .max(0.)
+                    .sqrt();
+                let [b, g, r] = [0, 1, 2].map(|i| (s[i] / 8. - 8. * mean[i]) / var.sqrt());
+                let v = [b, g, r, rem / var.sqrt()];
+                reference.push((
+                    y * stride + x,
+                    v,
+                    OrderedFloat(v.iter().map(|x| x * x).sum::<f64>()),
+                ));
+            }
+        }
+        reference.sort_unstable_by_key(|v| std::cmp::Reverse(v.2));
+    }
     let mut blocks = vec![];
-    for y in (0..t.h).step_by(32) {
-        for x in (0..t.w).step_by(32) {
-            let w = 32.min(t.w - x);
-            let h = 32.min(t.h - y);
+    let size = 32;
+    for y in (0..t.h).step_by(size) {
+        for x in (0..t.w).step_by(size) {
+            let w = size.min(t.w - x);
+            let h = size.min(t.h - y);
             let mut s = [0.; 3];
             let mut sq = 0.;
             for j in y..y + h {
@@ -348,13 +410,36 @@ fn register_except(image: &Image, t: &Image, skip: Option<(usize, usize)>) -> (f
                 let rem = (sq - inv * (b * b + g * g + red * red)).max(0.);
                 upper += m[0] * b + m[1] * g + m[2] * red + r * rem.sqrt();
             }
-            candidates.push(((upper - bias) / denom, x, y, denom, bias));
+            let bound = (upper - bias) / denom;
+            if bound + 1e-7 >= floor {
+                candidates.push((bound, x, y, denom, bias));
+            }
         }
     }
     candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    for (upper, x, y, denom, bias) in candidates {
+    'candidate: for (upper, x, y, denom, bias) in candidates {
         if upper + 1e-7 < best.0 {
             break;
+        }
+        if refine {
+            let a = y * stride + x;
+            let b = a + t.h * stride;
+            let scale = var.sqrt() / denom;
+            let [ub, ug, ur] = [0, 1, 2].map(|i| {
+                (sums[b + t.w][i] - sums[b][i] - sums[a + t.w][i] + sums[a][i]) as f64 * (8. / n)
+            });
+            let limit = 2. - 2. * floor.max(best.0) + 1e-7;
+            let mut error = 0.;
+            for &(offset, [tb, tg, tr, tn], _) in &reference {
+                let [b, g, r, n] = tiles[a + offset];
+                error += ((b - ub) * scale - tb).powi(2)
+                    + ((g - ug) * scale - tg).powi(2)
+                    + ((r - ur) * scale - tr).powi(2)
+                    + (n * scale - tn).powi(2);
+                if error > limit {
+                    continue 'candidate;
+                }
+            }
         }
         let mut dot = 0u64;
         for j in 0..t.h {
@@ -444,12 +529,12 @@ fn locate(
     maps: &Map<String, Mini>,
     title: &Value,
     top: &Image,
-) -> (Option<&'static str>, Option<Marker>) {
+) -> (Option<&'static str>, Option<Marker>, Option<[i64; 2]>) {
     if title["keys"] == json!(["D04"]) {
-        return (Some("D04"), None);
+        return (Some("D04"), None, None);
     }
     let Some(keys) = title["keys"].as_array() else {
-        return (None, None);
+        return (None, None, None);
     };
     let roi = top.crop([10, 18, 235, 152]);
     let n = roi.data.len() as f64;
@@ -461,7 +546,7 @@ fn locate(
         .sum::<f64>()
         < 36. * n
     {
-        return (None, None);
+        return (None, None, None);
     }
     for name in ["F05", "F06", "D04M01", "D04M02"] {
         if !keys.iter().any(|k| k == name) {
@@ -469,8 +554,8 @@ fn locate(
         }
         let m = &maps[name];
         let (score, x, y) = match name {
-            "D04M01" => register(top, &m.image),
-            "D04M02" => register(&m.image, &top.crop([16, 18, 224, 152])),
+            "D04M01" => register_above(top, &m.image, None, 0.53),
+            "D04M02" => register_above(&m.image, &top.crop([16, 18, 224, 152]), None, 0.53),
             _ => register(&m.image, &roi),
         };
         if (name.starts_with('F') && score >= 0.75) || (name.starts_with('D') && score > 0.53) {
@@ -481,10 +566,12 @@ fn locate(
                 } else {
                     m.marker(top, name == "D04M02", x, y)
                 },
+                (name == "D04M02")
+                    .then_some([80 - x as i64 + m.origin[0], 178 - y as i64 + m.origin[1]]),
             );
         }
     }
-    (None, None)
+    (None, None, None)
 }
 fn direction(image: &Image) -> Option<i64> {
     let (mut n, mut min, mut max) = (0, i64::MAX, 0);
@@ -523,10 +610,10 @@ struct Tracker {
     sent: Set<usize>,
 }
 impl Tracker {
-    fn assign(&mut self, now: f64, objects: &mut [Hit], usable: bool) {
+    fn assign(&mut self, now: f64, objects: &mut [Hit], usable: bool, hold: f64) {
         self.active.retain(|_, (t, _, _, count)| {
             let dt = now - *t;
-            dt >= 0. && dt <= if *count >= 2 { 0.50 } else { 0.24 }
+            dt >= 0. && dt <= if *count >= 2 { hold } else { 0.24 }
         });
         let mut proposals = vec![];
         for (i, h) in objects.iter().enumerate() {
@@ -668,8 +755,8 @@ impl Vision {
         } else {
             read(&self.titles, &top, self.right)
         };
-        let (name, marker) = if dark {
-            (Some("dark"), None)
+        let (name, marker, _) = if dark {
+            (Some("dark"), None, None)
         } else {
             locate(&self.maps, &title, &top)
         };
@@ -686,6 +773,7 @@ impl Vision {
             pts,
             &mut objects,
             marker.is_some() || name == Some("D04M02"),
+            0.50,
         );
         let sightings: Vec<_> = objects
             .iter()

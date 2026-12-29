@@ -140,8 +140,14 @@ impl Graph {
     // Python naturally releases losing histories. Remap only live graph IDs
     // after publishing a cut; all edges point to smaller IDs.
     pub fn retain<'a>(&mut self, rows: impl Iterator<Item = &'a mut Rows>) {
+        self.retain_since(rows, 0)
+    }
+    // Trial runs share a read-only prefix. Keep its IDs stable so that a
+    // failed 10 Hz trial cannot change the entrance used for 30 Hz.
+    pub fn retain_since<'a>(&mut self, rows: impl Iterator<Item = &'a mut Rows>, mark: usize) {
         let mut ids: Vec<_> = rows.flat_map(|r| r.values_mut()).collect();
         let mut keep = vec![false; self.0.len()];
+        keep[..mark].fill(true);
         for n in &ids {
             keep[**n] = true
         }

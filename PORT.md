@@ -17,7 +17,9 @@
 | `auto_passage`, `map_index`, `first_walk`, `east_entry`, `map_cues` | `src/vision/{passage,cues}.rs`。地名系列、地図照合、歩行・移動呪文等の進入、ピンとタッチ観測。 |
 | `palettes`, `observer`, `confirm`, `binding`, `edge_axes`, `pin_passage`, `dag_edge`, `axis_retry`, `seeded_passage`, `requery`, `occupancy_edge` の屋外既定経路 | `src/rom/renderer.rs`, `src/vision/prism.rs`, `src/passage.rs`, `src/passage/requery.rs`。東から西への転送・西終端での画像再照会と東への支持の投影。[比較条件と残件](PASSAGE.md)。 |
 
-**移植対象外・未接続**：過去の `retired/`、旧 `--legacy` の粗い観測間隔モデル、旧 SQLite/CSV の研究用経路、台帳の再生成、全 `validation/` コマンドの互換 CLI は含みません。`auto_passage` から `pin_hall.tail` 以降の広間への継続、広間の出生パルス・密な標本の自動抽出は未接続です。`hall_tracks` は候補の更新列・画像検出・必要なら出生窓を受け取ります。`vision` → `online` は別の逐次経路です。`live-hypothesis.json` と `templates.json` は原資料であり現 API の実行例ではありません。
+**広間までの自動経路**：`pin_hall.tail`, `route_chain`, `hall_tracks`, `hall_pulse.measure` は `src/pin.rs`, `src/passage/route.rs`, `src/vision/passage/hall.rs`, `src/micro/hall.rs`, `src/vision/pulse.rs`。東西から同じ履歴で広間へ継続し、毎回映像から10/30 Hz標本と出現窓を測定します。`hall_tracks` 単体の既存 API も維持します。
+
+**移植対象外・未接続**：過去の `retired/`、旧 `--legacy` の粗い観測間隔モデル、旧 SQLite/CSV の研究用経路、台帳の再生成、全 `validation/` コマンドの互換 CLI は含みません。`vision` → `online` は別の逐次経路です。`live-hypothesis.json` と `templates.json` は原資料であり現 API の実行例ではありません。
 
 ## 互換性のための扱い
 

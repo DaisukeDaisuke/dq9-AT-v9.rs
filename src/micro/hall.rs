@@ -3,17 +3,40 @@
 use super::*;
 use crate::live::relative_box;
 #[derive(Clone, Deserialize)]
-struct Hit {
-    foot: [f64; 2],
-    species: Option<usize>,
+pub(crate) struct Hit {
+    pub foot: [f64; 2],
+    pub species: Option<usize>,
+    #[serde(skip)]
+    pub rect: Option<[usize; 4]>,
 }
+pub(crate) type Samples = Map<i64, Vec<Hit>>;
 #[derive(Clone)]
 struct Foot {
     track: usize,
     xy: [f64; 2],
     label: usize,
+    rect: Option<[usize; 4]>,
 }
 type Events = Map<i64, Vec<Foot>>;
+// Only the standalone JSON API accepts external feet. The automatic path
+// uses boxes from the ROM matcher, in the lower screen's pixel coordinates.
+fn external_events(v: &Value, end: i64, budget: usize) -> Result<Events> {
+    let samples = read!(v, Samples);
+    let mut remaining = budget;
+    for (&f, hits) in samples.range(..=end) {
+        ensure!(
+            f >= 0
+                && hits.iter().all(|h| (0.0..=256.).contains(&h.foot[0])
+                    && (0.0..=192.).contains(&h.foot[1])
+                    && h.species != Some(0)),
+            "invalid hall sample"
+        );
+        remaining = remaining
+            .checked_sub(hits.len() + 1)
+            .ok_or("hall_sample_budget")?;
+    }
+    Ok(fragments(samples, end))
+}
 fn fragments(samples: Map<i64, Vec<Hit>>, end: i64) -> Events {
     let mut paths: Vec<Vec<(i64, Hit)>> = vec![];
     let mut active = Map::<usize, i64>::new();
@@ -59,6 +82,7 @@ fn fragments(samples: Map<i64, Vec<Hit>>, end: i64) -> Events {
             events.entry(f).or_default().push(Foot {
                 track: i + 1,
                 xy: h.foot,
+                rect: h.rect,
                 label: label.filter(|x| x.0 == f).map_or(0, |x| x.1),
             })
         }
@@ -169,6 +193,10 @@ impl Session {
         );
         let checkpoints = read!(v["checkpoints"], Set<i64>);
         let end = *checkpoints.last().ok_or("missing endpoint")?;
+        ensure!(
+            checkpoints.first().is_some_and(|&f| f >= 0) && end <= 9_007_199_254_740_991,
+            "invalid hall endpoint"
+        );
         let ticks = read!(v["ticks"],Map<String,Vec<Tick>>);
         ensure!(ticks.keys().eq(self.lanes.keys()), "supply all hall lanes");
         for seq in ticks.values() {
@@ -188,47 +216,6 @@ impl Session {
             start: read!(v, "start", f64, 0.),
             windows: read!(v,"windows",Map<usize,[i64;2]>,Map::new()),
         };
-        let events = fragments(read!(v["samples"],Map<i64,Vec<Hit>>), end);
-        let mark = self.graph.0.len();
-        let mut attempt = |events: &Events, withhold: Option<usize>, pulse: bool| {
-            let result = self.hall_pass(rom, &run, events, withhold, pulse);
-            self.graph.0.truncate(mark);
-            result.unwrap_or_else(|e| json!({"status":"UNRESOLVED","reason":e}))
-        };
-        let tracked = attempt(&events, None, false);
-        let mut info = json!({});
-        if let Some(dense) = v.get("dense") {
-            info["dense"] = attempt(&fragments(read!(dense,Map<i64,Vec<Hit>>), end), None, false)
-        }
-        if tracked["failed_stage"] == "label"
-            && let Some(last) = tracked["cuts"].as_array().and_then(|a| a.last())
-            && let [label] = array(&last["labels"])?
-        {
-            let mut probe = attempt(&events, Some(read!(label["track"], usize)), false);
-            probe["conditional"] = true.into();
-            probe["withheld_at"] = tracked["failed_at"].clone();
-            for (k, x) in object(label)? {
-                probe[k] = x.clone()
-            }
-            info["label_probe"] = probe
-        }
-        if tracked["status"] == "SUPPORTED" && !run.windows.is_empty() {
-            let mut pulse = attempt(&events, None, true);
-            pulse["conditional"] = true.into();
-            info["pulse"] = pulse
-        }
-        info["tracked"] = tracked;
-        Ok(info)
-    }
-    fn hall_pass(
-        &mut self,
-        rom: &Rom,
-        run: &Run,
-        events: &Events,
-        withhold: Option<usize>,
-        pulse: bool,
-    ) -> Result<Value> {
-        ensure!(!events.is_empty(), "no_confirmed_hall_fragment");
         let m = Model::new(
             &self.tape,
             &self.z,
@@ -237,6 +224,168 @@ impl Session {
             self.high,
             self.budget,
         );
+        let mut ctx = Context {
+            m: &m,
+            graph: &mut self.graph,
+            lanes: &self.lanes,
+            depth: self.times.len(),
+            epochs: &self.epochs,
+            graph_budget: self.graph_budget,
+        };
+        ensure!(
+            run.windows.iter().all(|(&id, [a, b])| id > 0 && a <= b),
+            "invalid birth window"
+        );
+        let events = external_events(&v["samples"], end, self.graph_budget)?;
+        let dense = v
+            .get("dense")
+            .map(|d| external_events(d, end, self.graph_budget))
+            .transpose()?;
+        ctx.compare(run, events, dense, None)
+    }
+}
+struct Context<'a> {
+    m: &'a Model<'a>,
+    graph: &'a mut Graph,
+    lanes: &'a Lanes,
+    depth: usize,
+    epochs: &'a [usize],
+    graph_budget: usize,
+}
+pub(crate) struct Clip {
+    samples: Events,
+    dense: Events,
+    images: Vec<vision::Image>,
+    checkpoints: Set<i64>,
+    pub start: f64,
+    pub end: i64,
+}
+impl Clip {
+    pub fn new(
+        start: f64,
+        images: Vec<vision::Image>,
+        samples: Samples,
+        dense: Samples,
+        mut checkpoints: Set<i64>,
+    ) -> Result<Self> {
+        let end = *samples.keys().last().ok_or("missing_hall_transfer")?;
+        let samples = fragments(samples, end);
+        let dense = fragments(dense, end);
+        ensure!(
+            !samples.is_empty() || !dense.is_empty() || !checkpoints.is_empty(),
+            "no_repeated_hall_match"
+        );
+        checkpoints.insert(end);
+        Ok(Self {
+            samples,
+            dense,
+            images,
+            checkpoints,
+            start,
+            end,
+        })
+    }
+}
+pub(crate) fn route(
+    m: &Model,
+    g: &mut Graph,
+    lanes: &Lanes,
+    ticks: Map<String, Vec<Tick>>,
+    clip: Clip,
+) -> Result<Value> {
+    let Clip {
+        samples,
+        dense,
+        images,
+        checkpoints,
+        start,
+        end,
+    } = clip;
+    let run = Run {
+        checkpoints,
+        ticks,
+        end,
+        start,
+        windows: Map::new(),
+    };
+    let mut ctx = Context {
+        m,
+        graph: g,
+        lanes,
+        depth: 0,
+        epochs: &[],
+        graph_budget: 500_000,
+    };
+    ctx.compare(run, samples, Some(dense), Some(&images))
+}
+impl Context<'_> {
+    fn compare(
+        &mut self,
+        mut run: Run,
+        events: Events,
+        dense: Option<Events>,
+        images: Option<&[vision::Image]>,
+    ) -> Result<Value> {
+        let mark = self.graph.0.len();
+        let mut attempt = |run: &Run, events: &Events, withhold: Option<usize>, pulse: bool| {
+            let result = self.hall_pass(run, events, withhold, pulse);
+            self.graph.0.truncate(mark);
+            self.graph.1.release();
+            result.unwrap_or_else(|e| json!({"status":"UNRESOLVED","reason":e}))
+        };
+        let tracked = attempt(&run, &events, None, false);
+        let mut info = json!({});
+        if let Some(dense) = dense {
+            info["dense"] = attempt(&run, &dense, None, false)
+        }
+        if tracked["failed_stage"] == "label"
+            && let Some(last) = tracked["cuts"].as_array().and_then(|a| a.last())
+            && let [label] = array(&last["labels"])?
+        {
+            let mut probe = attempt(&run, &events, Some(read!(label["track"], usize)), false);
+            probe["conditional"] = true.into();
+            probe["withheld_at"] = tracked["failed_at"].clone();
+            for (k, x) in object(label)? {
+                probe[k] = x.clone()
+            }
+            info["label_probe"] = probe
+        }
+        if tracked["status"] == "SUPPORTED" && (images.is_some() || !run.windows.is_empty()) {
+            let mut pulse = json!({"conditional":true,"status":"NO_EVIDENCE"});
+            if let Some(images) = images {
+                let origin = run.end + 1 - images.len() as i64;
+                let mut anchors = Map::new();
+                for (&f, feet) in &events {
+                    for p in feet {
+                        anchors.entry(p.track).or_insert((f, p.rect, f)).2 = f;
+                    }
+                }
+                let (evidence, windows) = vision::pulse::measure(images, origin, anchors);
+                run.windows = windows;
+                pulse["evidence"] = evidence;
+                pulse["offline"] = true.into();
+                pulse["images_through"] = run.end.into();
+            }
+            if !run.windows.is_empty() {
+                pulse
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(object(&attempt(&run, &events, None, true))?.clone());
+            }
+            info["pulse"] = pulse
+        }
+        info["tracked"] = tracked;
+        Ok(info)
+    }
+    fn hall_pass(
+        &mut self,
+        run: &Run,
+        events: &Events,
+        withhold: Option<usize>,
+        pulse: bool,
+    ) -> Result<Value> {
+        ensure!(!events.is_empty(), "no_confirmed_hall_fragment");
+        let m = self.m;
         let mut report = json!({"offline":true,"images_through":run.end,"samples":events.values().map(Vec::len).sum::<usize>(),"fragments":{},"cuts":[]});
         for (&f, feet) in events {
             for p in feet {
@@ -253,8 +402,9 @@ impl Session {
         let mut rows = self.lanes.clone();
         let mut last = -1;
         let mut identified = Set::new();
-        let g = &mut self.graph;
-        let mut depth = self.times.len();
+        let g = &mut *self.graph;
+        let mark = g.0.len();
+        let mut depth = self.depth;
         let mut current = Bits::ZERO;
         let mut through = 0.;
         for f in events
@@ -280,7 +430,7 @@ impl Session {
                 let seq = &ts[ts.partition_point(|t| t.pts.0 <= last as f64)
                     ..ts.partition_point(|t| t.pts.0 <= f as f64)];
                 let p = seq.last().ok_or("hall_sighting_outside_motion")?.pose.xyz;
-                let mut end = g.join(&m, r, seq, p, &sights)?;
+                let mut end = g.join(m, r, seq, p, &sights)?;
                 end.retain(|state, _| fits(state, p, feet));
                 if !end.is_empty() {
                     next.insert(lane.clone(), end);
@@ -335,12 +485,12 @@ impl Session {
                 }
             }
             let before = union(next.values().map(|r| g.bits(r)));
-            let evidence:Vec<_>=labels.iter().map(|s|json!({"track":s.track,"observed":s.species,"predicted":predictions(&m,g,&next,s.track)})).collect();
+            let evidence:Vec<_>=labels.iter().map(|s|json!({"track":s.track,"observed":s.species,"predicted":predictions(m,g,&next,s.track)})).collect();
             identified.extend(labels.iter().map(|s| s.track));
             if !labels.is_empty() && !next.is_empty() {
                 let mut bound = Lanes::new();
                 for (lane, r) in next {
-                    let states = g.join(&m, &r, &[], poses[&lane], &labels)?;
+                    let states = g.join(m, &r, &[], poses[&lane], &labels)?;
                     if !states.is_empty() {
                         bound.insert(lane, states);
                     }
@@ -352,11 +502,13 @@ impl Session {
             let unknown: Map<_, _> = feet
                 .iter()
                 .filter(|p| !identified.contains(&p.track))
-                .map(|p| (p.track, predictions(&m, g, &next, p.track)))
+                .map(|p| (p.track, predictions(m, g, &next, p.track)))
                 .collect();
             through = ((run.start + f as f64 / 30.) * 1000.).round_ties_even() / 1000.;
             let mut retro = json!({});
-            if self.epochs.len() > 1 {
+            if self.epochs.is_empty() {
+                retro = passage::project(g, &next)?;
+            } else if self.epochs.len() > 1 {
                 let history = preimages(g, &next, depth, &current, self.graph_budget)?;
                 for &cut in &self.epochs[1..] {
                     let b = union(history[cut - 1].values().cloned());
@@ -366,7 +518,7 @@ impl Session {
             report["cuts"].as_array_mut().unwrap().push(json!({
                 "f":f,"through":through,"tracks":feet.iter().map(|p|p.track).collect::<Vec<_>>(),
                 "before_label":before.count(),"labels":evidence,"unlabelled":unknown,
-                "nodes":nodes(&self.z,g,&next),"count":current.count(),
+                "nodes":nodes(m.z,g,&next),"count":current.count(),
                 "values":current.compact(),"retrospective":retro
             }));
             if current.is_zero() {
@@ -380,6 +532,7 @@ impl Session {
                 return Ok(report);
             }
             rows = next;
+            g.retain_since(rows.values_mut(), mark);
             last = f
         }
         report["status"] = json!("SUPPORTED");

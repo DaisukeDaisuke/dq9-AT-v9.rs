@@ -1,6 +1,7 @@
 //! Title prefilter, route confirmation and 30 Hz observations for auto_passage.
 //! Keep only a bounded pre-roll and measurements; no complete movie in Wasm.
 use super::*;
+mod hall;
 use crate::pin::Cue;
 use cues::{Reader, touch};
 use prism::{Dictionary, Observer};
@@ -202,6 +203,8 @@ pub struct Survey {
     gap: f64,
     count: usize,
     clip: Clip,
+    hall: Option<hall::Capture>,
+    matcher: Option<(Bank, Set<usize>)>,
     seed: Option<u32>,
 }
 impl Survey {
@@ -245,6 +248,8 @@ impl Survey {
             gap,
             count: 0,
             clip: Clip::default(),
+            hall: None,
+            matcher: None,
             seed: read!(info["seed"], Option<u32>),
         })
     }
@@ -312,19 +317,28 @@ impl Survey {
             start >= 0. && anchor.is_none_or(|t| t >= start),
             "invalid passage time"
         );
+        self.hall = None;
+        let visit = v["shrine_visit"].as_str().unwrap_or("unknown");
+        ensure!(
+            matches!(visit, "auto" | "first" | "unknown"),
+            "invalid shrine visit"
+        );
         self.clip = Clip {
             start,
             anchor,
-            visit: v["shrine_visit"].as_str().unwrap_or("unknown").into(),
+            visit: visit.into(),
             ..Default::default()
         };
         Ok(json!({"seed":self.seed}))
     }
-    pub fn frame(&mut self, pts: f64, rgba: &[u8]) -> Result<Value> {
+    pub fn frame(&mut self, rom: &Rom, pts: f64, rgba: &[u8]) -> Result<Value> {
         ensure!(
             rgba.len() == 512 * 192 * 4 && pts.is_finite(),
             "expected 512x192 RGBA and finite PTS"
         );
+        if self.hall.is_some() {
+            return self.hall_frame(rom, pts, rgba);
+        }
         let f = self.clip.n;
         let top = screen(rgba, 0);
         let bottom = screen(rgba, 1024);
@@ -342,6 +356,16 @@ impl Survey {
         c.n += 1;
         let mut name = None;
         if sample {
+            // Short movies and live input do not have a separate index.
+            if c.visit == "auto"
+                && c.west.is_none()
+                && title["keys"].as_array().is_some_and(|keys| {
+                    keys.iter()
+                        .any(|k| k.as_str().is_some_and(|name| name.starts_with("D04")))
+                })
+            {
+                c.visit = "unknown".into();
+            }
             name = if top
                 .data
                 .iter()
@@ -549,10 +573,26 @@ impl Survey {
         }
         Ok(r)
     }
-    pub fn solve(&self, rom: &Rom, v: &Value) -> Result<Value> {
+    pub fn solve(&mut self, rom: &Rom, v: &Value) -> Result<Value> {
+        ensure!(self.hall.is_none(), "hall already started");
         let mut row = self.finish(v)?;
         if row["status"] == "MEASURED" {
-            crate::passage::solve(rom, &self.clip.fields, v, &mut row)?;
+            let west = crate::passage::solve(rom, &self.clip.fields, v, &mut row)?;
+            if read!(v, "continue_hall", bool, false)
+                && let Some(west) = west
+            {
+                let limit = read!(v["hall_horizon"], Option<i64>);
+                ensure!(
+                    limit.is_none_or(|n| n > 0 && n % 3 == 0),
+                    "invalid hall horizon"
+                );
+                self.hall = Some(hall::Capture::new(
+                    west,
+                    *self.clip.fields[1].cues.last().unwrap(),
+                    limit,
+                ));
+                row["continue_hall"] = true.into();
+            }
         }
         Ok(row)
     }

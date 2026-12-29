@@ -7,7 +7,7 @@ use std::array::from_fn;
 pub(super) struct Hit {
     pub species: Option<usize>,
     score: f64,
-    xywh: Rect,
+    pub(super) xywh: Rect,
     pub foot: [f64; 2],
     view: String,
     pub track: usize,

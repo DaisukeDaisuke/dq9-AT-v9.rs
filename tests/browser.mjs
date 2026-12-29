@@ -30,13 +30,20 @@ try{
   await send('Page.reload',{ignoreCache:true});await sleep(1200);
   await choose('#rom',rom);await choose('#movie',video);
   await click('process');await sleep(150);await click('cancel');assert.equal(await status(),'停止しました');
+  if(process.env.SHARE){
+    await click('share');await until(x=>x.startsWith('ライブ '));await sleep(1000);
+    assert(await js(`!document.getElementById('livePreview').hidden`));
+    await click('cancel');assert.equal(await status(),'停止しました');
+    console.error('OK: screen capture, preview and stop');
+  }
   const live=process.env.LIVE_SEED;
   if(live)await js(`document.getElementById('initial').value=${JSON.stringify(live)}`);
   await click('camera');await until(x=>x.startsWith('ライブ '));await sleep(1200);
   console.error(await status());
   if(live){
-    for(let i=0;i<150;i++){
-      if(await js(`!document.getElementById('diagnostic').hidden`))break;
+    for(let i=0;i<(process.env.HALL?600:150);i++){
+      if(await status()==='解析完了')break;
+      if(!process.env.HALL && await js(`!document.getElementById('diagnostic').hidden`))break;
       if(i%10===0)console.error(await status(),await js(`document.getElementById('reading').textContent`));
       await sleep(500);
     }
@@ -54,6 +61,25 @@ try{
     await js(`document.getElementById('scrub').value=0;document.getElementById('scrub').dispatchEvent(new Event('input'))`);
     await sleep(250);
     assert(await js(`document.getElementById('reading').textContent.includes('#')`));
+  }
+  if(process.env.HALL){
+    const h=(reports[0].axis_retry??reports[0]).hall;
+    assert(h?.tracked && h?.dense,'expected a continuous hall observation');
+    assert(await js(`!document.getElementById('hall').hidden && !document.getElementById('hallPlot').hidden`));
+    const verdict=await js(`document.getElementById('verdict').textContent`);
+    for(const mode of ['tracked','dense',...(h.label_probe?['label_probe']:[])]){
+      await js(`{const m=document.getElementById('hallMode');m.value='${mode}';m.dispatchEvent(new Event('change'));}`);
+      assert.equal(await js(`document.getElementById('verdict').textContent`),verdict);
+      assert.equal(await js(`document.getElementById('hallMode').value`),mode);
+      if(mode==='label_probe')assert(await js(`document.getElementById('hallNote').textContent.includes('保留')`));
+      const button=`document.querySelector('#hallSteps button:enabled')`;
+      const time=await js(`${button}?.textContent.split('　')[0]`);
+      assert(time,mode);await js(`${button}.click()`);await sleep(300);
+      assert(await js(`document.getElementById('frameTime').textContent.startsWith('${time}')`));
+    }
+    await send('Emulation.setDeviceMetricsOverride',{width:390,height:820,mobile:true,deviceScaleFactor:1});
+    assert(await js(`document.documentElement.scrollWidth<=390`));
+    await send('Emulation.clearDeviceMetricsOverride');
   }
   console.log(JSON.stringify(reports));
 }finally{ws.close();}

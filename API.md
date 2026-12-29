@@ -10,8 +10,10 @@ AT は**消費後の番号**です。ビット0は進入候補にはなります
 
 1. `survey`：ROM 読込後に 1 回。`video`（拡張子付きの録画名）、`seed` は任意。`touch_origin:[128,107]`、索引の固定 `fps` を省略すると同期フレームの間隔を想定。分析対象ごとに初期化。`passage_index` は ROM 不要で `visits:[{first,last,keys},…]` から同じ通過窓と `shrine_visit` を返す単体版。
 2. 長時間録画のみ：`engine.scan(pts,rgba)` を実 PTS 昇順で呼ぶ。左画面上部の 256×18 または横並び 512×192。`scan_result` で `visits` と `passages:[{window:[start,stop,anchor],shrine_visit},…]`。地名だけでは進入としない。
-3. 区間ごとに `passage_start`（`start` は秒、任意の `anchor,shrine_visit`）。横並び 512×192、30 Hz の各実画像を `JSON.parse(engine.passage_frame(pts,rgba))` に渡す。`null` または `f,map,title,cue,pin_screen,spots,entry,ready,reason`。`ready:true` で止め、再利用時は次の `passage_start` から。カット番号 `f` は各区間の先頭を0とする映像標本番号。ゲーム内更新番号ではない。
+3. 区間ごとに `passage_start`（`start` は秒、任意の `anchor,shrine_visit`）。横並び 512×192、30 Hz の各実画像を `JSON.parse(engine.passage_frame(pts,rgba))` に渡す。`null` または `f,map,title,cue,pin_screen,spots,entry,ready,reason`。最初の `ready:true` で屋外を照合する。`passage_start` は前の通過の履歴・画像・観測を破棄する。カット番号 `f` は各区間の先頭を0とする映像標本番号。ゲーム内更新番号ではない。
 4. `passage_finish` は測定結果、`passage_solve` は加えて屋外 DAG を実行。`measurements:true` で両区間の `cues,spots`、`save_support:true` で各カットの十六進マスク。`entry_window:[0,59999]` は両端を含む（実装上 `hi<100000`）、`requery:false` は v6 `--no-requery` 比較用。`SUPPORTED` なら `current` が西終端の AT 候補、`retrospective.F05` は東出口側の事後支持。`CONTRADICTION` と `UNRESOLVED` を区別し、東の位置の一部を外した `axis_retry` は別の条件付き診断。ここで得た `current` だけを新しい屋内セッションの初期値にしない。
+5. `passage_solve` に `continue_hall:true` を指定し、応答にも `continue_hall:true` があれば、西の結果を表示したまま **次の1枚** から同じ `passage_frame` を続ける。西の最終画像の再送、`passage_start` や `start` の再発行はしない。`shrine_visit` は手順3で指定：`auto` は先行するほこらの記録のない最初の町歩行のみ初訪問と仮定、`unknown`（省略時）は進行不明、`first` は明示的な初訪問仮説。録画全体では手順2の値を使う。`hall_horizon` は手順4で任意指定する広間進入からの30 Hz標本数（正の3の倍数）。既定では最初の広間中断まで。転送探索35秒、広間1800枚の資源上限は別。上限・欠測・指定終端未達は矛盾ではない。
+6. `stage:"hall"` の返値の `between` は直前の確認から今回までの中間2枚の敵検出。2回目の `ready:true` または入力終了で `hall_solve` を1回実行。結果は `route,contacts,loads,entry` と種別初見の対照、`tracked`（10 Hz）・`dense`（30 Hz）の独立した追跡。`images_through` は最終画像、`cuts[].retrospective` の `F05,west_cut,F06` は東出口・西18秒時点・西出口の事後支持。単一種族保留 `label_probe` と画像の出現窓 `pulse` は条件付きの別試行。Worker はこの応答を対応する `hall` または `axis_retry.hall` に格納し、西の判定と混ぜない。`hall_solve` はこの実行の履歴を消費する。再試行は映像を読み直す。
 
 ## 単発クエリ
 
@@ -25,7 +27,7 @@ AT は**消費後の番号**です。ビット0は進入候補にはなります
 | `pickup_timer` | [pickup-timer.json](examples/pickup-timer.json) に `op` を追加。任意の `spring`（0〜7）。時計境界で機会を否定できなければ `pickup_clock_unresolved`。 |
 | `pickup_schedule` | `spring,initial,calls`。`initial` に `seconds,index,sweep,window_start`、各呼出しに `pts,effective_ms` と必要に応じ `full,special`。通常の満杯不明は再抽選機会だけ `[0,2]`。 |
 | `clock_cells` | `zone,increments`。生成時計の更新量列（0〜50 ms）から、空進入時計の比較結果が同じ整数閉区間を返す。 |
-| `pin_paths` | `map` は `F05`,`F06`,`D04M02`。F05 は `entry:"walk"` で町からの通常進入、`entry:"zoom"`（従来の省略時）で移動呪文等の固定進入。`cues:[{f,pin,angle},…]` は連続したフレーム、ROM 原点相対の符号付き地図ピクセル `[x,z]` とタッチ角（1周 `0x6488`）。欠測は `null`。`biases,width,beam,exit,cadence,pad_preview,party_size` を指定可。戻り値の `ticks` は下記の `segments` 等で使用可能。`exit` の既定は F05 のみ真。範囲を切った事後の軌跡候補で、網羅性は保証しない。 |
+| `pin_paths` | `map` は `F05`,`F06`,`D04M02`。F05 は `entry:"walk"` で町からの通常進入、`entry:"zoom"`（従来の省略時）で移動呪文等の固定進入。`cues:[{f,pin,angle},…]` は連続したフレーム、ROM 原点相対の符号付き地図ピクセル `[x,z]` とタッチ角（1周 `0x6488`）。欠測は `null`。`biases,width,beam,exit,cadence,pad_preview,party_size` を指定可。単体リクエストの上限は3600標本、`beam` 1024、補正候補256個。フレーム番号は絶対値2^53未満、ピン・角度・補正は符号付き32ビット以内。保留中の候補と接触済みの姿勢・操作列が1ブロックで256 MiBを超える場合は `pin_search_budget` を返し、枝を勝手に間引かない。戻り値の `ticks` は下記の `segments` 等で使用可能。`exit` の既定は F05 のみ真。範囲を切った事後の軌跡候補で、網羅性は保証しない。 |
 
 ## 永続マイクロスライド
 
@@ -36,7 +38,7 @@ AT は**消費後の番号**です。ビット0は進入候補にはなります
 3. 各 `tick` は `pts,xyz,facing,home,tod` が必須。`home` はプレイヤーの保持ノードの添字。既定は `true_ms:33,effective_ms:33,ticks:2,pickup:[0],party:[],generate:true,move:true,register:true`。生成だけ移動前なら `before:{xyz,facing,home,party}`。任意で `zone,retainers,wall_slots`。更新順は生成→共有採取→スロット順の移動・消滅。前回の時点を再利用せず、今回時点を超える更新も渡さないでください。
 4. `transfer`: 新規進入・戦闘復帰を確認した場合のみ。`pts,zone,entries:{レーン:{xyz,clock,gaps:[…]}}`。`gaps` は全体にも指定可能。親別なら各レーンの `by_parent` に `Field` 昇順の消費数配列を渡します。`null` は未解決、`[0]` は0と判明した場合。暗転を追加の生成機会にしません。
 5. `decision`: 最終判定。`feedback` は進入から各観測時点までのレーン別の支持 AT 配列です。任意の `current:[…]` で終点の条件を絞れます。`explain` は `a` を指定し、同じ履歴に沿った進入・出生・消滅・観測境界の一例を返します。`UNRESOLVED` の場合は更新途中の候補を公開せず、`feedback` は最後に成立した時点までです。
-6. `hall_tracks`: 現セッションの支持を入口とする**非破壊・オフライン**診断。`ticks:{レーン:[…]}` の `pts` は絶対フレーム番号、`samples:{フレーム:[{foot:[u,v],species:IDまたはnull},…]}`、`checkpoints:[…]`、任意の `start`（動画秒）、`dense`（別標本列）、`windows:{track:[lo,hi]}`。`tracked` を厳密結果として残し、単独ラベルで矛盾した場合に限り、そのラベルだけを抜いた `label_probe` を別に返します。位置は捨てず後続の目撃も照合します。`retrospective` は転送直前への支持を転送カット番号で表示します。ライブ判定には戻しません。
+6. `hall_tracks`: 現セッションの支持を入口とする**非破壊・オフライン**診断。`ticks:{レーン:[…]}` の `pts` は絶対フレーム番号、`samples:{フレーム:[{foot:[u,v],species:IDまたはnull},…]}`、`checkpoints:[…]`、任意の `start`（動画秒）、`dense`（別標本列）、`windows:{track:[lo,hi]}`。フレーム番号は非負の安全整数。足元は下画面内（縁を含む）、未確定の種族は `null`。終端までのフレームと検出件数の合計は入力列ごとに `graph_budget` 以下。`tracked` を厳密結果として残し、単独ラベルで矛盾した場合に限り、そのラベルだけを抜いた `label_probe` を別に返します。位置は捨てず後続の目撃も照合します。`retrospective` は転送直前への支持を転送カット番号で表示します。ライブ判定には戻しません。
 
 ## 屋外観測と映像
 

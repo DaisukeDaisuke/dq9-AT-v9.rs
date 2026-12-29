@@ -1,7 +1,9 @@
 //! auto_passage.solve_fields: hybrid edge first pass, retaining support across maps.
 use super::*;
 mod requery;
+mod route;
 use field::*;
+pub(crate) use route::{Entrance, Room, West};
 use slide::*;
 use vision::{Spot, passage::Leg};
 type Lanes = Map<usize, Rows>;
@@ -84,45 +86,67 @@ fn observations(
 fn bits(g: &Graph, lanes: &Lanes) -> Bits {
     union(lanes.values().map(|r| g.bits(r)))
 }
-fn project(g: &Graph, lanes: &Lanes) -> Result<Value> {
+pub(crate) fn project<K>(g: &Graph, lanes: &Map<K, Rows>) -> Result<Value> {
     let mut todo = vec![];
     for &n in lanes.values().flat_map(|r| r.values()) {
-        todo.push((n, g[n].bits.clone()))
+        todo.push((n, g[n].bits.clone(), None))
     }
-    let mut seen = Map::<Id, Bits>::new();
-    let mut mask = Bits::ZERO;
-    let mut paths = Set::new();
-    let mut widths = Set::new();
-    while let Some((id, b)) = todo.pop() {
-        let done = seen.entry(id).or_default();
+    let mut seen = Map::<(Id, Option<usize>), Bits>::new();
+    let mut cuts = Map::<_, (Bits, Set<usize>, Set<usize>)>::new();
+    while let Some((id, b, mut tail)) = todo.pop() {
+        let done = seen.entry((id, tail)).or_default();
         let b = b.minus(done);
         if b.is_zero() {
             continue;
         }
         *done |= &b;
         ensure!(seen.len() <= 500_000, "route_feedback_budget");
+        // The single tail join marks the original +540 cut, not the exit.
+        if g[id].boundary.is_some()
+            && let Some(lane) = tail.take()
+        {
+            let (mask, paths, _) = cuts.entry("west_cut").or_default();
+            *mask |= &b;
+            paths.insert(lane);
+        }
         for e in &g[id].edges {
             let p = &g[e.parent];
             let prior = ((&b & &e.mask) >> e.width) & &p.bits;
             if prior.is_zero() {
                 continue;
             }
-            if let Some(("F05", lane)) = p.source {
+            let mut via = tail;
+            if let Some((name, lane)) = p.source {
+                let (mask, paths, widths) = cuts.entry(name).or_default();
                 paths.insert(lane);
                 widths.insert(e.width);
-                mask |= &prior
-            } else {
-                todo.push((e.parent, prior))
+                *mask |= &prior;
+                if name == "F05" {
+                    continue;
+                }
+                via = Some(lane);
             }
+            todo.push((e.parent, prior, via))
         }
     }
-    Ok(json!({"F05":{"values":mask.compact(),"count":mask.count(),"lanes":paths,"widths":widths}}))
+    let mut report = json!({});
+    for (name, (mask, paths, widths)) in cuts {
+        report[name] =
+            json!({"values":mask.compact(),"count":mask.count(),"lanes":paths,"widths":widths});
+    }
+    Ok(report)
 }
-fn handoff(g: &mut Graph, tape: &Tape, lanes: Lanes, loads: &[usize]) -> Result<Id> {
+fn handoff(
+    g: &mut Graph,
+    tape: &Tape,
+    lanes: Lanes,
+    loads: &[usize],
+    source: &'static str,
+) -> Result<Id> {
     let mut edges = vec![];
     for (lane, rows) in lanes {
         for (_, n) in rows {
-            let origin = g.transfer_origin(n, "F05", lane);
+            let origin = g.transfer_origin(n, source, lane);
             for &d in loads {
                 edges.push(Edge::plain(origin, tape.shift(&g[n].bits, d)?, d))
             }
@@ -217,7 +241,13 @@ impl Cut<'_> {
         Ok(out)
     }
 }
-fn fields(rom: &Rom, data: &[Leg; 2], v: &Value, row: &mut Value, retry: bool) -> Result<()> {
+fn fields(
+    rom: &Rom,
+    data: &[Leg; 2],
+    v: &Value,
+    row: &mut Value,
+    retry: bool,
+) -> Result<Option<West>> {
     let [lo, hi] = read!(v, "entry_window", [usize; 2], [0, 59999]);
     ensure!(
         lo <= hi && hi < 100000,
@@ -237,7 +267,11 @@ fn fields(rom: &Rom, data: &[Leg; 2], v: &Value, row: &mut Value, retry: bool) -
         } else {
             "walk"
         };
-        let (lanes, mut info) = pin::passage(rom, name, kind, &leg.cues, leg.scale, &z)?;
+        let pin::Passage {
+            lanes,
+            paths,
+            report: mut info,
+        } = pin::passage(rom, name, kind, &leg.cues, leg.scale, &z)?;
         let mut rows = Lanes::new();
         let mut end = 0;
         let mut cuts: Set<_> = leg.spots.keys().copied().collect();
@@ -330,11 +364,11 @@ fn fields(rom: &Rom, data: &[Leg; 2], v: &Value, row: &mut Value, retry: bool) -
         if rows.is_empty() {
             row["status"] = json!("CONTRADICTION");
             row["failed"] = json!(name);
-            return Ok(());
+            return Ok(None);
         }
         if i == 0 {
             let loads = read!(atlas::load(&json!({"key":"F06"}))?["draws"], Vec<usize>);
-            root = handoff(&mut g, &tape, rows, &loads)?;
+            root = handoff(&mut g, &tape, rows, &loads, "F05")?;
             row["handoff"] = json!({"loads":loads,"west_entry_count":g[root].bits.count()});
         } else {
             if read!(v, "requery", bool, true) {
@@ -345,7 +379,7 @@ fn fields(rom: &Rom, data: &[Leg; 2], v: &Value, row: &mut Value, retry: bool) -
                     row["status"] = json!("CONTRADICTION");
                     row["failed"] = json!(name);
                     row["failed_stage"] = json!("requery");
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             let support = bits(&g, &rows);
@@ -353,25 +387,34 @@ fn fields(rom: &Rom, data: &[Leg; 2], v: &Value, row: &mut Value, retry: bool) -
             row["count"] = json!(support.count());
             row["current"] = json!(support.numbers());
             row["status"] = json!("SUPPORTED");
+            g.retain(rows.values_mut());
+            return Ok(Some(West {
+                g,
+                tape,
+                rows,
+                paths,
+                scale: leg.scale,
+            }));
         }
     }
-    Ok(())
+    Ok(None)
 }
-pub fn solve(rom: &Rom, data: &[Leg; 2], v: &Value, row: &mut Value) -> Result<()> {
+pub fn solve(rom: &Rom, data: &[Leg; 2], v: &Value, row: &mut Value) -> Result<Option<West>> {
     row["entry_window"] = json!(read!(v, "entry_window", [usize; 2], [0, 59999]));
     row["hybrid_edge"] = json!(true);
     row["occupancy_edge"] = json!(read!(v, "requery", bool, true));
-    if let Err(e) = fields(rom, data, v, row, false) {
-        row["status"] = json!("UNRESOLVED");
-        row["reason"] = json!(e)
-    }
+    let run = |out: &mut Value, retry| {
+        fields(rom, data, v, out, retry).unwrap_or_else(|e| {
+            out["status"] = json!("UNRESOLVED");
+            out["reason"] = json!(e);
+            None
+        })
+    };
+    let mut west = run(row, false);
     if row["failed"] == "F05" {
         let mut trial = json!({"entry":row["entry"],"seed":row["seed"],"start":row["start"],"conditional":true});
-        if let Err(e) = fields(rom, data, v, &mut trial, true) {
-            trial["status"] = json!("UNRESOLVED");
-            trial["reason"] = json!(e)
-        }
+        west = run(&mut trial, true);
         row["axis_retry"] = trial;
     }
-    Ok(())
+    Ok(west)
 }

@@ -19,6 +19,7 @@ function fail(e){
     /ROM|nds|nitro/i.test(text)?'日本版 ROM を選び直してください。':
     /MP4|codec|decod/i.test(text)?'Chrome または Edge で MP4 録画を選び直してください。':
     /NotAllowed|NotFound|permission/i.test(text)?'カメラまたは共有画面を選び、アクセスを許可してください。':
+    /capture queue/.test(text)?'映像を録画して、同じ区間をもう一度解析してください。':
     /横並び|左右/.test(text)?'画面全体を左右に並べてください。':'入力を確認して、もう一度開始してください。';
   halt(`エラー：${advice}`);
 }
@@ -26,13 +27,20 @@ function submit(s,frame){
   // Release the camera's surface before the worker does any recognition.
   // Holding even a few frames while registering a new map stalls capture.
   try {
-    if(session!==s || s.pending>=30)return;
+    if(session!==s)return;
     const pts=frame.timestamp/1e6;
+    s.epoch??=pts;
+    const bin=Math.floor((pts-s.epoch)*30+0.49998);
+    // Copy at most one real frame per bin. A west solve or a slow hall
+    // match must not stop capture. Fail rather than imply a complete tail.
+    if(bin<=s.last)return;
+    if(s.pending>=1800)throw Error('capture queue full');
+    s.last=bin;
     const w=frame.displayWidth,h=Math.round(w*3/8);
     if(w<512 || h>frame.displayHeight)throw Error('横並び2画面、幅512px以上の映像が必要です');
     s.ctx.drawImage(frame,0,0,w,h,0,0,512,192);
     const pixels=s.ctx.getImageData(0,0,512,192).data;
-    s.epoch??=pts;s.pending++;
+    s.pending++;
     s.worker.postMessage({pixels,pts:pts-s.epoch},[pixels.buffer]);
   }finally{frame.close();}
 }
@@ -86,7 +94,7 @@ async function begin(mode){
   if(mode==='movie' && !file)return progress('録画を選択してください。');
   if(!isSecureContext || (mode==='share' && !navigator.mediaDevices?.getDisplayMedia) || (mode==='camera' && !navigator.mediaDevices?.getUserMedia))return progress('Chrome または Edge で公開ページを開いてください。');
   const worker=new Worker(new URL('./auto.js',import.meta.url),{type:'module'});
-  const s=session={worker,pending:0};
+  const s=session={worker,pending:0,last:-1};
   for(const id of ['rom','movie','initial','camera','share','process'])$(id).disabled=true;
   $('cancel').disabled=false;
   resetReview();
